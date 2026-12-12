@@ -1,7 +1,9 @@
 export type ApiErrorBody = {
   error?: { code?: string; message?: string; details?: unknown[] }
-  detail?: string
+  detail?: string | ApiValidationIssue[]
 }
+
+export type ApiValidationIssue = { loc?: Array<string | number>; msg?: string; type?: string }
 
 export type Collection<T> = {
   data: T[]
@@ -36,15 +38,28 @@ export function setAccessToken(token?: string) {
   accessToken = token
 }
 
+export function getAccessToken() {
+  return accessToken
+}
+
+export function getApiWebSocketUrl(path: string) {
+  const baseUrl = import.meta.env.DEV ? window.location.origin : resolvedApiBaseUrl
+  const url = new URL(`/api/v1${path}`, baseUrl)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url.toString()
+}
+
 export class ApiError extends Error {
   readonly status?: number
   readonly code?: string
+  readonly validationIssues?: ApiValidationIssue[]
 
-  constructor(message: string, status?: number, code?: string) {
+  constructor(message: string, status?: number, code?: string, validationIssues?: ApiValidationIssue[]) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.validationIssues = validationIssues
   }
 }
 
@@ -84,7 +99,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
       : response.status === 422 && typeof body.detail !== 'string'
         ? 'Please check the information and try again.'
         : body.error?.message || (typeof body.detail === 'string' ? body.detail : undefined) || 'We couldn’t complete that request. Please try again.'
-    throw new ApiError(message, response.status, body.error?.code)
+    throw new ApiError(message, response.status, body.error?.code, Array.isArray(body.detail) ? body.detail : undefined)
   }
   if (response.status === 204) return undefined as T
   return (await response.json()) as T

@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -136,16 +136,31 @@ def _active_member_ids(db: Session, group_id: UUID) -> list[UUID]:
     )).all())
 
 
-def _serialize_group(db: Session, group: Group) -> dict:
-    member_count = db.scalar(select(func.count()).select_from(Membership).where(
-        Membership.group_id == group.id, Membership.status == "active",
-    )) or 0
+def _serialize_group(db: Session, group: Group, *, member_count: int | None = None) -> dict:
+    if member_count is None:
+        member_count = db.scalar(select(func.count()).select_from(Membership).where(
+            Membership.group_id == group.id, Membership.status == "active",
+        )) or 0
     return {
         "id": str(group.id), "name": group.name, "description": group.description,
         "currency": group.currency, "status": group.status, "member_count": member_count,
         "join_approval_required": group.join_approval_required,
         "created_at": group.created_at.isoformat(),
     }
+
+
+def _serialize_groups(db: Session, groups: list[Group]) -> list[dict]:
+    if not groups:
+        return []
+    counts = dict(db.execute(
+        select(Membership.group_id, func.count())
+        .where(
+            Membership.group_id.in_([group.id for group in groups]),
+            Membership.status == "active",
+        )
+        .group_by(Membership.group_id)
+    ).all())
+    return [_serialize_group(db, group, member_count=counts.get(group.id, 0)) for group in groups]
 
 
 def _serialize_invitation(db: Session, item: Invitation) -> dict:
@@ -168,12 +183,25 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def _serialize_expense(db: Session, expense: Expense) -> dict:
-    payer = db.get(User, expense.paid_by_user_id)
-    splits = db.scalars(select(ExpenseSplit).where(ExpenseSplit.expense_id == expense.id).order_by(ExpenseSplit.user_id)).all()
+def _serialize_expense(
+    db: Session,
+    expense: Expense,
+    *,
+    users_by_id: dict[UUID, User] | None = None,
+    splits_by_expense: dict[UUID, list[ExpenseSplit]] | None = None,
+) -> dict:
+    payer = users_by_id.get(expense.paid_by_user_id) if users_by_id is not None else db.get(User, expense.paid_by_user_id)
+    splits = (
+        splits_by_expense.get(expense.id, [])
+        if splits_by_expense is not None
+        else db.scalars(select(ExpenseSplit).where(ExpenseSplit.expense_id == expense.id).order_by(ExpenseSplit.user_id)).all()
+    )
+    if users_by_id is None:
+        user_ids = {split.user_id for split in splits}
+        users_by_id = {person.id: person for person in db.scalars(select(User).where(User.id.in_(user_ids))).all()} if user_ids else {}
     split_data = []
     for split in splits:
-        user = db.get(User, split.user_id)
+        user = users_by_id.get(split.user_id)
         split_data.append({
             "user_id": str(split.user_id), "username": user.username if user else None,
             "display_name": user.display_name if user else None, "amount": _money(split.amount),
@@ -189,9 +217,31 @@ def _serialize_expense(db: Session, expense: Expense) -> dict:
     }
 
 
-def _serialize_settlement(db: Session, item: Settlement) -> dict:
-    payer = db.get(User, item.payer_user_id)
-    recipient = db.get(User, item.recipient_user_id)
+def _serialize_expenses(db: Session, expenses: list[Expense]) -> list[dict]:
+    """Serialize a result page using bounded queries instead of per-expense lookups."""
+    if not expenses:
+        return []
+    expense_ids = [expense.id for expense in expenses]
+    splits = db.scalars(
+        select(ExpenseSplit)
+        .where(ExpenseSplit.expense_id.in_(expense_ids))
+        .order_by(ExpenseSplit.expense_id, ExpenseSplit.user_id)
+    ).all()
+    split_ids: dict[UUID, list[ExpenseSplit]] = {}
+    user_ids = {expense.paid_by_user_id for expense in expenses}
+    for split in splits:
+        split_ids.setdefault(split.expense_id, []).append(split)
+        user_ids.add(split.user_id)
+    users = {person.id: person for person in db.scalars(select(User).where(User.id.in_(user_ids))).all()}
+    return [
+        _serialize_expense(db, expense, users_by_id=users, splits_by_expense=split_ids)
+        for expense in expenses
+    ]
+
+
+def _serialize_settlement(db: Session, item: Settlement, *, users_by_id: dict[UUID, User] | None = None) -> dict:
+    payer = users_by_id.get(item.payer_user_id) if users_by_id is not None else db.get(User, item.payer_user_id)
+    recipient = users_by_id.get(item.recipient_user_id) if users_by_id is not None else db.get(User, item.recipient_user_id)
     return {
         "id": str(item.id), "group_id": str(item.group_id),
         "payer_user_id": str(item.payer_user_id), "recipient_user_id": str(item.recipient_user_id),
@@ -200,6 +250,14 @@ def _serialize_settlement(db: Session, item: Settlement) -> dict:
         "amount": _money(item.amount), "currency": item.currency, "status": item.status,
         "created_at": item.created_at.isoformat(),
     }
+
+
+def _serialize_settlements(db: Session, items: list[Settlement]) -> list[dict]:
+    if not items:
+        return []
+    user_ids = {item.payer_user_id for item in items} | {item.recipient_user_id for item in items}
+    users = {person.id: person for person in db.scalars(select(User).where(User.id.in_(user_ids))).all()}
+    return [_serialize_settlement(db, item, users_by_id=users) for item in items]
 
 
 def _require_active_group(db: Session, group_id: UUID) -> Group:
@@ -242,32 +300,73 @@ def _split_amounts(payload: ExpenseCreate) -> list[tuple[UUID, Decimal]]:
     return [(user_id, Decimal(value + (i < remainder)) / 100) for i, (user_id, value) in enumerate(paise)]
 
 
-def _group_net_balances(db: Session, group_id: UUID) -> dict[UUID, Decimal]:
-    member_ids = _active_member_ids(db, group_id)
-    balances = {user_id: ZERO for user_id in member_ids}
-    expenses = db.scalars(select(Expense).where(Expense.group_id == group_id, Expense.status == "active")).all()
-    for expense in expenses:
-        balances[expense.paid_by_user_id] = balances.get(expense.paid_by_user_id, ZERO) + expense.total_amount
-        for split in db.scalars(select(ExpenseSplit).where(ExpenseSplit.expense_id == expense.id)).all():
-            balances[split.user_id] = balances.get(split.user_id, ZERO) - split.amount
-    confirmed = db.scalars(select(Settlement).where(Settlement.group_id == group_id, Settlement.status == "confirmed")).all()
-    for settlement in confirmed:
-        balances[settlement.payer_user_id] = balances.get(settlement.payer_user_id, ZERO) + settlement.amount
-        balances[settlement.recipient_user_id] = balances.get(settlement.recipient_user_id, ZERO) - settlement.amount
+def _group_net_balances_many(db: Session, group_ids: list[UUID]) -> dict[UUID, dict[UUID, Decimal]]:
+    """Aggregate balances for several groups with a fixed number of SQL queries."""
+    group_ids = list(dict.fromkeys(group_ids))
+    if not group_ids:
+        return {}
+
+    balances: dict[UUID, dict[UUID, Decimal]] = {group_id: {} for group_id in group_ids}
+    for group_id, user_id in db.execute(
+        select(Membership.group_id, Membership.user_id).where(
+            Membership.group_id.in_(group_ids), Membership.status == "active",
+        )
+    ):
+        balances[group_id][user_id] = ZERO
+
+    paid_rows = db.execute(
+        select(Expense.group_id, Expense.paid_by_user_id, func.sum(Expense.total_amount))
+        .where(Expense.group_id.in_(group_ids), Expense.status == "active")
+        .group_by(Expense.group_id, Expense.paid_by_user_id)
+    )
+    for group_id, user_id, amount in paid_rows:
+        balances[group_id][user_id] = balances[group_id].get(user_id, ZERO) + amount
+
+    split_rows = db.execute(
+        select(Expense.group_id, ExpenseSplit.user_id, func.sum(ExpenseSplit.amount))
+        .join(Expense, Expense.id == ExpenseSplit.expense_id)
+        .where(Expense.group_id.in_(group_ids), Expense.status == "active")
+        .group_by(Expense.group_id, ExpenseSplit.user_id)
+    )
+    for group_id, user_id, amount in split_rows:
+        balances[group_id][user_id] = balances[group_id].get(user_id, ZERO) - amount
+
+    settlement_rows = db.execute(
+        select(Settlement.group_id, Settlement.payer_user_id, Settlement.recipient_user_id,
+               func.sum(Settlement.amount))
+        .where(Settlement.group_id.in_(group_ids), Settlement.status == "confirmed")
+        .group_by(Settlement.group_id, Settlement.payer_user_id, Settlement.recipient_user_id)
+    )
+    for group_id, payer_id, recipient_id, amount in settlement_rows:
+        balances[group_id][payer_id] = balances[group_id].get(payer_id, ZERO) + amount
+        balances[group_id][recipient_id] = balances[group_id].get(recipient_id, ZERO) - amount
     return balances
+
+
+def _group_net_balances(db: Session, group_id: UUID) -> dict[UUID, Decimal]:
+    return _group_net_balances_many(db, [group_id])[group_id]
 
 
 def _pairwise_outstanding(db: Session, group_id: UUID, debtor_id: UUID, creditor_id: UUID) -> tuple[Decimal, Decimal]:
     """Return confirmed debt and already-pending proposals for one debtor/creditor pair."""
-    confirmed_debt = ZERO
-    expenses = db.scalars(select(Expense).where(Expense.group_id == group_id, Expense.status == "active")).all()
-    for expense in expenses:
-        splits = db.scalars(select(ExpenseSplit).where(ExpenseSplit.expense_id == expense.id)).all()
-        for split in splits:
-            if split.user_id == debtor_id and expense.paid_by_user_id == creditor_id:
-                confirmed_debt += split.amount
-            elif split.user_id == creditor_id and expense.paid_by_user_id == debtor_id:
-                confirmed_debt -= split.amount
+    paid_to_creditor = func.coalesce(func.sum(case(
+        ((Expense.paid_by_user_id == creditor_id) & (ExpenseSplit.user_id == debtor_id), ExpenseSplit.amount),
+        else_=ZERO,
+    )), ZERO)
+    paid_to_debtor = func.coalesce(func.sum(case(
+        ((Expense.paid_by_user_id == debtor_id) & (ExpenseSplit.user_id == creditor_id), ExpenseSplit.amount),
+        else_=ZERO,
+    )), ZERO)
+    paid_to_creditor, paid_to_debtor = db.execute(
+        select(paid_to_creditor, paid_to_debtor)
+        .select_from(ExpenseSplit)
+        .join(Expense, Expense.id == ExpenseSplit.expense_id)
+        .where(
+            Expense.group_id == group_id, Expense.status == "active",
+            Expense.paid_by_user_id.in_([debtor_id, creditor_id]),
+        )
+    ).one()
+    confirmed_debt = paid_to_creditor - paid_to_debtor
     settlements = db.scalars(select(Settlement).where(
         Settlement.group_id == group_id,
         Settlement.status.in_(["confirmed", "pending"]),
@@ -292,11 +391,11 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
         .where(Membership.user_id == user.id, Membership.status == "active")
         .order_by(Group.updated_at.desc())
     ).all()
+    balances_by_group = _group_net_balances_many(db, [group.id for group in groups])
     owed_by_you = ZERO
     owed_to_you = ZERO
     for group in groups:
-        group_balances = _group_net_balances(db, group.id)
-        user_group_balance = group_balances.get(user.id, ZERO)
+        user_group_balance = balances_by_group[group.id].get(user.id, ZERO)
         owed_by_you += abs(min(user_group_balance, ZERO))
         owed_to_you += max(user_group_balance, ZERO)
     recent = db.scalars(
@@ -315,9 +414,9 @@ def dashboard(db: Session = Depends(get_db), user: User = Depends(get_current_us
         "currency": INR,
     }
     return {
-        "data": [_serialize_expense(db, item) for item in recent],
+        "data": _serialize_expenses(db, recent),
         "summary": summary,
-        "groups": [_serialize_group(db, item) for item in groups[:8]],
+        "groups": _serialize_groups(db, groups[:8]),
     }
 
 
@@ -331,7 +430,7 @@ def list_groups(
     ).order_by(Group.updated_at.desc())
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     groups = db.scalars(query.limit(limit).offset(offset)).all()
-    return _collection([_serialize_group(db, group) for group in groups], total, limit, offset)
+    return _collection(_serialize_groups(db, groups), total, limit, offset)
 
 
 @router.post("/groups", status_code=status.HTTP_201_CREATED, summary="Create an INR group")
@@ -899,7 +998,7 @@ def list_expenses(group_id: UUID, limit: int = Query(default=20, ge=1, le=100), 
     query = select(Expense).where(Expense.group_id == group_id, Expense.status == "active").order_by(Expense.expense_date.desc(), Expense.created_at.desc())
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     items = db.scalars(query.limit(limit).offset(offset)).all()
-    return _collection([_serialize_expense(db, item) for item in items], total, limit, offset)
+    return _collection(_serialize_expenses(db, items), total, limit, offset)
 
 
 @router.get("/groups/{group_id}/analytics/expense-distribution", summary="Get expense spending by payer")
@@ -938,6 +1037,14 @@ def expense_distribution(
         .where(*filters)
         .group_by(Expense.paid_by_user_id)
     ).all()
+    share_rows = db.execute(
+        select(ExpenseSplit.user_id, func.sum(ExpenseSplit.amount))
+        .join(Expense, Expense.id == ExpenseSplit.expense_id)
+        .where(*filters)
+        .group_by(ExpenseSplit.user_id)
+    ).all()
+    paid_amount = sum((amount or ZERO for payer_id, amount in aggregate_rows if payer_id == user.id), ZERO)
+    shared_amount = sum((amount or ZERO for member_id, amount in share_rows if member_id == user.id), ZERO)
     # Include payers from historical expenses even if they are no longer active members.
     payer_ids = [payer_id for payer_id, _ in aggregate_rows]
     historical_users = {}
@@ -963,6 +1070,11 @@ def expense_distribution(
                             "percentage": float((amount or ZERO) / total * 100) if total else 0})
     return {"data": {"group_id": str(group_id), "currency": group.currency,
                      "total_expenses": _money(total), "member_count": len(member_rows),
+                     "current_user_expense": {
+                         "paid_amount": _money(paid_amount),
+                         "share_amount": _money(shared_amount),
+                         "share_percentage": float(shared_amount / total * 100) if total else 0,
+                     },
                      "members": members}}
 
 
@@ -982,7 +1094,8 @@ def list_all_expenses(limit: int = Query(default=20, ge=1, le=100), offset: int 
     )
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = db.execute(query.limit(limit).offset(offset)).all()
-    items = [{**_serialize_expense(db, expense), "group_name": group_name} for expense, group_name in rows]
+    serialized = _serialize_expenses(db, [expense for expense, _group_name in rows])
+    items = [{**item, "group_name": rows[index][1]} for index, item in enumerate(serialized)]
     return _collection(items, total, limit, offset)
 
 
@@ -1192,9 +1305,10 @@ def personal_balances(db: Session = Depends(get_db), user: User = Depends(get_cu
     groups = db.scalars(select(Group).join(Membership, Membership.group_id == Group.id).where(
         Membership.user_id == user.id, Membership.status == "active",
     ).order_by(Group.name)).all()
+    balances_by_group = _group_net_balances_many(db, [group.id for group in groups])
     return {"data": [{
         "group_id": str(group.id), "group_name": group.name,
-        "net_amount": _money(_group_net_balances(db, group.id).get(user.id, ZERO)),
+        "net_amount": _money(balances_by_group[group.id].get(user.id, ZERO)),
         "currency": group.currency,
     } for group in groups]}
 
@@ -1203,7 +1317,7 @@ def personal_balances(db: Session = Depends(get_db), user: User = Depends(get_cu
 def list_settlements(group_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _membership(db, group_id, user.id)
     items = db.scalars(select(Settlement).where(Settlement.group_id == group_id).order_by(Settlement.created_at.desc())).all()
-    return {"data": [_serialize_settlement(db, item) for item in items]}
+    return {"data": _serialize_settlements(db, items)}
 
 
 @router.get("/groups/{group_id}/settlement-options", summary="List members the signed-in user can settle with")
@@ -1219,7 +1333,7 @@ def settlement_options(group_id: UUID, db: Session = Depends(get_db), user: User
     for person, _membership_row in members:
         outstanding, pending = _pairwise_outstanding(db, group_id, user.id, person.id)
         available = max(ZERO, outstanding - pending)
-        if available > ZERO:
+        if outstanding > ZERO:
             options.append({
                 "user_id": str(person.id), "username": person.username,
                 "display_name": person.display_name, "currency": group.currency,
@@ -1235,7 +1349,7 @@ def list_my_settlements(db: Session = Depends(get_db), user: User = Depends(get_
         Membership.user_id == user.id, Membership.status == "active",
     )
     items = db.scalars(select(Settlement).where(Settlement.group_id.in_(group_ids)).order_by(Settlement.created_at.desc())).all()
-    return {"data": [_serialize_settlement(db, item) for item in items]}
+    return {"data": _serialize_settlements(db, items)}
 
 
 @router.get("/settlements/{settlement_id}", summary="Get settlement details")

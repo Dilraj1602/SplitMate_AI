@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { allocateShares, formatPaise, localDateForInput, parseInrToPaise } from './splitMath'
+import { allocateShares, formatPaise, localDateForInput, parseInrToPaise, validateInrAmount } from './splitMath'
 
 describe('INR split preview arithmetic', () => {
   it('formats the selected local calendar day for a date input', () => {
@@ -73,5 +73,15 @@ describe('INR split preview arithmetic', () => {
     expect(parseInrToPaise('12.3')).toBe(1230n)
     expect(parseInrToPaise('12.345')).toBeNull()
     expect(formatPaise(9007199254740993123n)).toBe('90071992547409931.23')
+  })
+
+  it('classifies invalid expense amounts before calculating a preview', () => {
+    expect(validateInrAmount('')).toBe('required')
+    expect(validateInrAmount('-1000.00')).toBe('negative')
+    expect(validateInrAmount('0')).toBe('zero')
+    expect(validateInrAmount('1.234')).toBe('precision')
+    expect(validateInrAmount('10000000000')).toBe('too_large')
+    expect(validateInrAmount('1234.50')).toBeNull()
+    expect(() => allocateShares('10000000000', [{ user_id: 'a' }], 'equal')).toThrow('valid positive amount')
   })
 })

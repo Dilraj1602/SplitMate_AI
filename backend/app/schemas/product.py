@@ -7,6 +7,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
+# Windows commonly reports this valid legacy IANA alias, while deployments may
+# ship only the canonical identifier in their system zoneinfo database.
+TIMEZONE_ALIASES = {"Asia/Calcutta": "Asia/Kolkata"}
+
+
+def normalize_timezone(value: str) -> str:
+    value = TIMEZONE_ALIASES.get(value, value)
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("Provide a valid IANA timezone.") from exc
+    return value
+
+
 def validate_money_scale(value: Decimal) -> Decimal:
     if value.as_tuple().exponent < -2:
         raise ValueError("Amounts support at most two decimal places.")
@@ -72,7 +86,7 @@ class InvitationCreate(BaseModel):
 
 class ExpenseShareInput(BaseModel):
     user_id: UUID
-    amount: Decimal = Field(ge=0)
+    amount: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
 
     @field_validator("amount")
     @classmethod
@@ -96,12 +110,20 @@ class ExpenseCreate(BaseModel):
     description: str = Field(min_length=1, max_length=255)
     expense_date: date
     currency: Literal["INR"]
-    total_amount: Decimal = Field(gt=0)
+    total_amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     paid_by_user_id: UUID
     split_type: Literal["equal", "exact", "percentage"]
     splits: list[ExpenseShareInput] = Field(min_length=1, max_length=100)
     percentages: list[PercentageInput] | None = None
     idempotency_key: str | None = Field(default=None, max_length=64)
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a description.")
+        return value
 
     @field_validator("total_amount")
     @classmethod
@@ -111,7 +133,7 @@ class ExpenseCreate(BaseModel):
 
 class AutopayCreate(BaseModel):
     description: str = Field(min_length=1, max_length=255)
-    amount: Decimal = Field(gt=0)
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
     currency: Literal["INR"] = "INR"
     payer_user_id: UUID
     split_type: Literal["equal", "exact", "percentage"]
@@ -123,19 +145,33 @@ class AutopayCreate(BaseModel):
     end_date: date | None = None
     timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
 
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a description.")
+        return value
+
     @field_validator("timezone")
     @classmethod
     def valid_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError("Provide a valid IANA timezone.") from exc
-        return value
+        return normalize_timezone(value)
 
 
 class ExpensePatch(BaseModel):
     description: str | None = Field(default=None, min_length=1, max_length=255)
-    total_amount: Decimal | None = Field(default=None, gt=0)
+    total_amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a description.")
+        return value
 
     @model_validator(mode="after")
     def require_update(self):
@@ -169,10 +205,7 @@ class ProfilePatch(BaseModel):
     @field_validator("timezone")
     @classmethod
     def profile_timezone(cls, value: str | None) -> str | None:
-        if value is not None:
-            try: ZoneInfo(value)
-            except (ZoneInfoNotFoundError, ValueError) as exc: raise ValueError("Provide a valid IANA timezone.") from exc
-        return value
+        return normalize_timezone(value) if value is not None else None
 
 
 class ChangePassword(BaseModel):

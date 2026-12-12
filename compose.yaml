@@ -1,0 +1,89 @@
+x-backend-environment: &backend-environment
+  DATABASE_URL: ${DATABASE_URL_DOCKER:-postgresql+psycopg://splitmate_app:splitmate_local_dev@postgres:5432/splitmate_ai}
+  SECRET_KEY: ${SECRET_KEY:-local-dev-secret-key-change-before-deploy}
+  ENVIRONMENT: development
+  FRONTEND_BASE_URL: http://localhost:5173
+  CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+  DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-30}
+  DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-1800}
+  BREVO_API_KEY: ${BREVO_API_KEY:-}
+  BREVO_SENDER_EMAIL: ${BREVO_SENDER_EMAIL:-}
+  BREVO_SENDER_NAME: ${BREVO_SENDER_NAME:-SplitMate AI}
+  AI_PROVIDER: ${AI_PROVIDER:-ollama}
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+  AI_TEMPERATURE: ${AI_TEMPERATURE:-0}
+  AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-60}
+  AI_MAX_RETRIES: ${AI_MAX_RETRIES:-2}
+  WHISPER_MODEL: ${WHISPER_MODEL:-tiny}
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-splitmate_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-splitmate_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-splitmate_local_dev}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - splitmate_postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    image: splitmateai-backend:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uv", "run", "alembic", "-c", "backend/alembic.ini", "upgrade", "head"]
+    environment: *backend-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    image: splitmateai-backend:local
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uv", "run", "uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    environment: *backend-environment
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      VITE_API_BASE_URL: http://api:8000
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  splitmate_postgres_data:
+  frontend_node_modules:

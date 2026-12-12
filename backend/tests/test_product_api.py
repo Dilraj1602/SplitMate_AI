@@ -83,6 +83,9 @@ def test_group_expense_balance_settlement_and_notifications(monkeypatch):
         assert analytics.status_code == 200
         assert analytics.json()["data"]["total_expenses"] == "100.00"
         assert analytics.json()["data"]["member_count"] == 3
+        assert analytics.json()["data"]["current_user_expense"] == {
+            "paid_amount": "100.00", "share_amount": "50.00", "share_percentage": 50.0,
+        }
         assert {row["username"]: row["total_spent"] for row in analytics.json()["data"]["members"]} == {
             "alice": "100.00", "bob": "0.00", "carol": "0.00",
         }
@@ -139,6 +142,10 @@ def test_group_expense_balance_settlement_and_notifications(monkeypatch):
             "recipient_user_id": str(alice_id), "amount": "30.00",
         })
         assert second_proposal.status_code == 201, second_proposal.text
+        fully_pending_options = client.get(f"/api/v1/groups/{group_id}/settlement-options", headers=bob_headers).json()["data"]
+        assert fully_pending_options[0]["outstanding_amount"] == "50.00"
+        assert fully_pending_options[0]["pending_amount"] == "50.00"
+        assert fully_pending_options[0]["available_amount"] == "0.00"
         assert client.get("/api/v1/settlements", headers=bob_headers).status_code == 200
         assert client.get(f"/api/v1/settlements/{settlement_id}", headers=alice_headers).status_code == 200
         # A pending settlement leaves balances unchanged until the recipient confirms it.

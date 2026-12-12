@@ -6,6 +6,21 @@ export function localDateForInput(now = new Date()): string {
 }
 export type ShareInput = { user_id: string; value?: string }
 export type AllocatedShare = { user_id: string; amount: string }
+export const MAX_INR_AMOUNT_PAISE = 999_999_999_999n
+
+export type AmountValidation = 'required' | 'invalid' | 'negative' | 'zero' | 'too_large' | 'precision' | null
+
+export function validateInrAmount(value: string): AmountValidation {
+  const normalized = value.trim()
+  if (!normalized) return 'required'
+  if (normalized.startsWith('-')) return 'negative'
+  if (/^\d+\.\d{3,}$/.test(normalized)) return 'precision'
+  const parsed = parseInrToPaise(normalized)
+  if (parsed === null) return 'invalid'
+  if (parsed === 0n) return 'zero'
+  if (parsed > MAX_INR_AMOUNT_PAISE) return 'too_large'
+  return null
+}
 
 export function parseInrToPaise(value: string): bigint | null {
   const match = /^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/.exec(value.trim())
@@ -30,7 +45,7 @@ function percentageToBasisPoints(value: string | undefined): bigint | null {
 
 export function allocateShares(total: string, participants: ShareInput[], mode: SplitMode): AllocatedShare[] {
   const totalPaise = parseInrToPaise(total)
-  if (totalPaise === null || totalPaise <= 0n) throw new Error('Enter a positive amount with up to two decimal places.')
+  if (totalPaise === null || totalPaise <= 0n || totalPaise > MAX_INR_AMOUNT_PAISE) throw new Error('Enter a valid positive amount up to ₹9,999,999,999.99.')
   if (participants.length === 0) throw new Error('Select at least one participant.')
   const ordered = [...participants].sort((a, b) => a.user_id.localeCompare(b.user_id))
 

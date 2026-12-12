@@ -4,6 +4,7 @@ from backend.app.models.product import (
     ActivityEvent,
     AIConversation,
     AIMessage,
+    AIUserMemory,
     AIPendingAction,
     AutopayParticipant,
     AutopayOccurrence,
@@ -22,7 +23,7 @@ from backend.app.models.product import (
 )
 
 __all__ = [
-    "User", "AuthOtp", "AuthOtpIpRequest", "Group", "Membership", "Invitation", "InviteLink", "AIConversation", "AIMessage", "AIPendingAction",
+    "User", "AuthOtp", "AuthOtpIpRequest", "Group", "Membership", "Invitation", "InviteLink", "AIConversation", "AIMessage", "AIUserMemory", "AIPendingAction",
     "JoinCode", "JoinRequest", "Expense", "ExpenseSplit", "Settlement", "Notification", "ActivityEvent",
     "RecurringAutopay", "AutopayParticipant", "AutopayOccurrence", "AutopayReminderLog",
 ]

@@ -93,7 +93,24 @@ describe('AuthPage registration feedback', () => {
     await user.type(screen.getByLabelText('Confirm password'), 'abcde')
     await user.click(screen.getByRole('button', { name: 'Create account' }))
 
-    expect(screen.getByText('Password must be at least 6 characters.')).toBeInTheDocument()
+    const message = screen.getByText('Password must be at least 6 characters.')
+    expect(message).toHaveClass('field-error')
+    expect(screen.getByLabelText('Password').parentElement?.parentElement).toContainElement(message)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('shows login email and password errors below their fields', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const user = userEvent.setup()
+    render(<MemoryRouter><AuthProvider><AuthPage mode="login" /></AuthProvider></MemoryRouter>)
+    await user.type(screen.getByLabelText('Email address'), 'not-an-email')
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+
+    const emailError = screen.getByText('Enter a valid email address.')
+    const passwordError = screen.getByText('Enter your password.')
+    expect(screen.getByLabelText('Email address').parentElement).toContainElement(emailError)
+    expect(screen.getByLabelText('Password').parentElement?.parentElement).toContainElement(passwordError)
     expect(fetch).not.toHaveBeenCalled()
   })
 })
@@ -111,7 +128,9 @@ describe('OTP authentication screens', () => {
     expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/api/v1/auth/verify-email'), expect.objectContaining({
       body: JSON.stringify({ email: 'person@example.com', code: '123456' }),
     }))
-    expect(window.localStorage.length).toBe(0)
+    expect(window.localStorage.getItem('email')).toBeNull()
+    expect(window.localStorage.getItem('verification_code')).toBeNull()
+    expect(window.localStorage.getItem('splitmate_access_token')).toBeNull()
     expect(window.sessionStorage.length).toBe(0)
   })
 

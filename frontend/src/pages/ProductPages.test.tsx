@@ -4,18 +4,121 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
-import { AccountSettingsPage, AllExpensesPage, ExpenseRows, GroupBalancesPage, SecurityPage, SettlementCreatePage, InviteMemberPage, InviteLinkPage, InvitePreviewPage, NotificationsPage } from './ProductPages'
+import { AccountSettingsPage, AllExpensesPage, ExpenseCreatePage, ExpenseRows, GroupPage, SecurityPage, SettlementsPage, InviteMemberPage, InviteLinkPage, InvitePreviewPage, NotificationsPage } from './ProductPages'
+import { LandingPage } from './AuthPages'
 import { AuthProvider } from '../app/auth'
 import { ToastProvider } from '../components/ui/ToastProvider'
 import { QuickActionPreferencesProvider } from '../features/quickActions/preferences'
+import { AppShell } from '../layouts/AppShell'
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.sessionStorage.clear() })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.sessionStorage.clear(); window.localStorage.removeItem('splitmate-theme'); delete document.documentElement.dataset.theme })
 function renderWithQueries(ui: ReactNode, initialEntries = ['/']) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(<ToastProvider><QueryClientProvider client={client}><MemoryRouter initialEntries={initialEntries}>{ui}</MemoryRouter></QueryClientProvider></ToastProvider>)
 }
 
 describe('account settings and expense details', () => {
+  it('offers the saved theme toggle on the public landing page', async () => {
+    const user = userEvent.setup()
+    renderWithQueries(<LandingPage />)
+    await user.click(screen.getByRole('button', { name: 'Switch to dark theme' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
+    expect(window.localStorage.getItem('splitmate-theme')).toBe('dark')
+    expect(screen.getByRole('button', { name: 'Switch to light theme' })).toBeInTheDocument()
+  })
+
+  it('persists the dark theme and keeps the sidebar identity to a truncated username', async () => {
+    const username = 'very_long_splitmate_username_123456'
+    window.sessionStorage.setItem('splitmate_access_token', 'test-token')
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      const body = url.endsWith('/auth/me') ? { data: { id: 'user-id' } }
+        : url.endsWith('/users/me') ? { data: { id: 'user-id', username, display_name: 'Long Display Name', email: 'very.long.email.address@example.com' } }
+          : url.endsWith('/notifications/unread-count') ? { data: { unread_count: 0 } }
+            : { data: [] }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const user = userEvent.setup()
+    render(<ToastProvider><QueryClientProvider client={client}><MemoryRouter initialEntries={['/app']}><AuthProvider><Routes><Route path="/app" element={<AppShell />}><Route index element={<p>Overview content</p>} /></Route></Routes></AuthProvider></MemoryRouter></QueryClientProvider></ToastProvider>)
+
+    expect(await screen.findByText(username)).toBeInTheDocument()
+    expect(screen.queryByText('very.long.email.address@example.com')).not.toBeInTheDocument()
+    expect(screen.getByText(username)).toHaveAttribute('title', username)
+    await user.click(screen.getByRole('button', { name: 'Switch to dark theme' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
+    expect(window.localStorage.getItem('splitmate-theme')).toBe('dark')
+    await user.click(screen.getByRole('button', { name: 'Switch to light theme' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+  })
+
+  it('shows a negative amount error directly below the amount field', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ user_id: 'alice', username: 'alice', display_name: 'Alice' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    const user = userEvent.setup()
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId/expenses/new" element={<ExpenseCreatePage />} /></Routes>, ['/app/groups/group-id/expenses/new'])
+
+    const amount = await screen.findByLabelText('Amount (INR)')
+    await user.type(amount, '-1000.00')
+    await user.tab()
+
+    const fieldError = await screen.findByText('Amount must be greater than 0.')
+    expect(fieldError).toHaveClass('field-error')
+    expect(amount).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByLabelText('Amount (INR)').parentElement).toContainElement(fieldError)
+    expect(screen.getByText('Enter an amount')).toBeInTheDocument()
+  })
+
+  it('shows a back action and uses a parent page when there is no prior route', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })))
+    const user = userEvent.setup()
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId/expenses" element={<p>Group expense list</p>} /><Route path="/app/groups/:groupId/expenses/new" element={<ExpenseCreatePage />} /></Routes>, ['/app/groups/group-id/expenses/new'])
+    await user.click(await screen.findByRole('button', { name: 'Back' }))
+    expect(await screen.findByText('Group expense list')).toBeInTheDocument()
+  })
+
+  it('lets the payer split an expense between other group members without a blocking alert', async () => {
+    const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'POST') return new Response(JSON.stringify({ data: { id: 'created-expense' } }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      return new Response(JSON.stringify({ data: [
+        { user_id: 'alice', username: 'alice', display_name: 'Alice' },
+        { user_id: 'bob', username: 'bob', display_name: 'Bob' },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetch)
+    const user = userEvent.setup()
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId/expenses/new" element={<ExpenseCreatePage />} /><Route path="/app/groups/:groupId/expenses/:expenseId" element={<p>Created expense detail</p>} /></Routes>, ['/app/groups/group-id/expenses/new'])
+
+    await user.type(await screen.findByLabelText('Description'), 'Lunch for the team')
+    await user.type(screen.getByLabelText('Amount (INR)'), '100')
+    await user.selectOptions(screen.getByLabelText('Paid by'), 'alice')
+    await user.click(screen.getByLabelText('Bob'))
+    await user.click(screen.getByRole('button', { name: 'Save expense' }))
+
+    expect(await screen.findByText('Created expense detail')).toBeInTheDocument()
+    expect(JSON.parse(fetch.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string)).toMatchObject({ paid_by_user_id: 'alice', splits: [{ user_id: 'bob', amount: '100.00' }] })
+  })
+
+  it('shows a timezone validation error under the recurring schedule', async () => {
+    const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'POST') return new Response(JSON.stringify({ detail: [{ loc: ['body', 'timezone'], msg: 'Value error, Provide a valid IANA timezone.', type: 'value_error' }] }), { status: 422, headers: { 'Content-Type': 'application/json' } })
+      return new Response(JSON.stringify({ data: [{ user_id: 'alice', username: 'alice', display_name: 'Alice' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    })
+    vi.stubGlobal('fetch', fetch)
+    const user = userEvent.setup()
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId/expenses/new" element={<ExpenseCreatePage />} /></Routes>, ['/app/groups/group-id/expenses/new'])
+
+    await user.type(await screen.findByLabelText('Description'), 'Test')
+    await user.type(screen.getByLabelText('Amount (INR)'), '100')
+    await user.selectOptions(screen.getByLabelText('Paid by'), 'alice')
+    await user.click(screen.getByLabelText('Select all'))
+    await user.click(screen.getByLabelText('Make this a recurring autopay request'))
+    await user.click(screen.getByRole('button', { name: 'Send autopay request' }))
+
+    const timezoneError = await screen.findByText('Your device timezone is not supported. Check the timezone setting and try again.')
+    expect(timezoneError).toHaveClass('field-error')
+    expect(timezoneError.parentElement).toHaveClass('form-stack')
+  })
+
   it('lets regular members copy the stable invitation link without management actions', async () => {
     window.sessionStorage.setItem('splitmate_access_token', 'member-token')
     const clipboardWrite = vi.fn().mockResolvedValue(undefined)
@@ -120,52 +223,62 @@ describe('account settings and expense details', () => {
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ current_password: ' oldpass ', new_password: ' newpass ' })
   })
 
-  it('renders every group member with their own calculated balance', async () => {
+  it('shows group totals, the current user share, and payer distribution on group overview', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const url = String(input)
-      const body = url.endsWith('/users/me') ? { data: { id: 'alice-id' } } : { data: [
-        { user_id: 'alice-id', username: 'alice', display_name: 'Alice', net_amount: '50.00', currency: 'INR', position: 'owed_to' },
-        { user_id: 'bob-id', username: 'bob', display_name: 'Bob', net_amount: '-50.00', currency: 'INR', position: 'owes' },
-        { user_id: 'carol-id', username: 'carol', display_name: 'Carol', net_amount: '0.00', currency: 'INR', position: 'settled' },
-      ] }
+      const body = url.endsWith('/users/me') ? { data: { id: 'alice-id' } }
+        : url.endsWith('/groups/group-id') ? { data: { id: 'group-id', name: 'Weekend trip', status: 'active', member_count: 3 } }
+          : url.includes('/analytics/expense-distribution') ? { data: { group_id: 'group-id', currency: 'INR', total_expenses: '100.00', member_count: 3, current_user_expense: { paid_amount: '100.00', share_amount: '50.00', share_percentage: 50 }, members: [
+            { user_id: 'alice-id', username: 'alice', display_name: 'Alice', total_spent: '100.00', percentage: 100 },
+          ] } }
+            : { data: [] }
       return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
-    renderWithQueries(<GroupBalancesPage groupId="group-id" />)
-    expect(await screen.findByText('Alice')).toBeInTheDocument()
-    expect(screen.getByText('Bob')).toBeInTheDocument()
-    expect(screen.getByText('Carol')).toBeInTheDocument()
-    expect(screen.getByText('₹ 50.00')).toBeInTheDocument()
-    expect(screen.getByText('−₹ 50.00')).toBeInTheDocument()
-    expect(screen.getByText('You')).toBeInTheDocument()
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId" element={<GroupPage/>}/></Routes>, ['/app/groups/group-id'])
+    expect(await screen.findByText('Total group expenses')).toBeInTheDocument()
+    expect(screen.getByText('Your expense share')).toBeInTheDocument()
+    expect(screen.getByText('Your share of group total')).toBeInTheDocument()
+    expect(screen.getByText('50.0%')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Balances' })).not.toBeInTheDocument()
   })
 
-  it('labels each expense payer using the authenticated user ID', async () => {
+  it('shows payer credits, owed shares, and uninvolved expenses distinctly', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const body = String(input).endsWith('/users/me') ? { data: { id: 'alice-id' } } : { data: [
-        { id: 'one', group_id: 'group-id', description: 'Groceries', total_amount: '120.00', currency: 'INR', expense_date: '2026-10-26', paid_by_user_id: 'alice-id', payer_name: 'Alice' },
-        { id: 'two', group_id: 'group-id', description: 'Taxi', total_amount: '80.00', currency: 'INR', expense_date: '2026-10-25', paid_by_user_id: 'bob-id', payer_name: 'Bob' },
+        { id: 'one', group_id: 'group-id', description: 'Groceries', total_amount: '120.00', currency: 'INR', expense_date: '2026-10-26', paid_by_user_id: 'alice-id', payer_name: 'Alice', splits: [{ user_id: 'alice-id', amount: '20.00' }, { user_id: 'bob-id', amount: '100.00' }] },
+        { id: 'two', group_id: 'group-id', description: 'Taxi', total_amount: '80.00', currency: 'INR', expense_date: '2026-10-25', paid_by_user_id: 'bob-id', payer_name: 'Bob', splits: [{ user_id: 'alice-id', amount: '30.00' }, { user_id: 'bob-id', amount: '50.00' }] },
+        { id: 'three', group_id: 'group-id', description: 'Coffee', total_amount: '40.00', currency: 'INR', expense_date: '2026-10-24', paid_by_user_id: 'carol-id', payer_name: 'Carol', splits: [{ user_id: 'bob-id', amount: '40.00' }] },
       ] }
       return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
     renderWithQueries(<ExpenseRows endpoint="/groups/group-id/expenses" />)
-    expect(await screen.findByText('Paid by you')).toBeInTheDocument()
-    expect(screen.getByText('Paid by Bob')).toBeInTheDocument()
+    expect(await screen.findByText(/You paid · ₹100.00 owed to you/)).toBeInTheDocument()
+    expect(screen.getByText(/Your share · ₹30.00 owed/)).toBeInTheDocument()
+    expect(screen.getAllByText(/Not in your split/)).toHaveLength(2)
+    expect(screen.getByRole('link', { name: /Groceries/ })).toHaveClass('expense-role-credit')
+    expect(screen.getByRole('link', { name: /Taxi/ })).toHaveClass('expense-role-debit')
+    expect(screen.getByRole('link', { name: /Coffee/ })).toHaveClass('expense-role-neutral')
   })
 
-  it('prefills a partial settlement from server-calculated available debt', async () => {
+  it('shows settlement balances on the group settlements page and prefills a partial proposal', async () => {
     const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === 'POST') return new Response(JSON.stringify({ data: { id: 'settlement-id' } }), { status: 201, headers: { 'Content-Type': 'application/json' } })
-      return new Response(JSON.stringify({ data: [{ user_id: 'alice-id', username: 'alice', display_name: 'Alice', currency: 'INR', outstanding_amount: '50.00', pending_amount: '0.00', available_amount: '50.00' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      const url = String(_input)
+      const body = url.endsWith('/groups/group-id/settlements')
+        ? { data: [] }
+        : { data: [{ user_id: 'alice-id', username: 'alice', display_name: 'Alice', currency: 'INR', outstanding_amount: '50.00', pending_amount: '0.00', available_amount: '50.00' }] }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
     })
     vi.stubGlobal('fetch', fetch)
     const user = userEvent.setup()
-    const entry = '/app/groups/group-id/settlements/new'
-    renderWithQueries(<Routes><Route path="/app/groups/:groupId/settlements/new" element={<SettlementCreatePage/>}/></Routes>, [entry])
-    await user.selectOptions(await screen.findByLabelText('Pay to / Settle with'), 'alice-id')
+    const entry = '/app/groups/group-id/settlements'
+    renderWithQueries(<Routes><Route path="/app/groups/:groupId/settlements" element={<SettlementsPage/>}/></Routes>, [entry])
+    expect(await screen.findByText(/Outstanding ₹50.00 · Available now ₹50.00/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Settle' }))
     expect(screen.getByLabelText('Amount')).toHaveValue(50)
     await user.clear(screen.getByLabelText('Amount'))
     await user.type(screen.getByLabelText('Amount'), '20')
-    expect(screen.getByText(/You are paying/)).toHaveTextContent('You are paying Alice ₹20.00.')
+    expect(screen.getByText(/You are proposing to pay/)).toHaveTextContent('You are proposing to pay Alice ₹20.00.')
     await user.click(screen.getByRole('button', { name: 'Record proposed settlement' }))
     expect(await screen.findByRole('status')).toHaveTextContent(/Settlement proposal sent to Alice/)
     const postCall = fetch.mock.calls.find(([, init]) => init?.method === 'POST')

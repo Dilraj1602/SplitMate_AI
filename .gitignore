@@ -222,9 +222,11 @@ debug.log
 # - backend/tests/
 # - approved operational and audit records in docs/ (allowlisted below)
 # - .env.example
+/context.md
 /docs/*
 !/docs/BUG_REPORT.md
 !/docs/TESTING_REPORT.md
+!/docs/API_TEST_CASES.md
 !/docs/TEST_CASES.md
 !/docs/FIX_SUMMARY.md
 !/docs/AI_ARCHITECTURE.md

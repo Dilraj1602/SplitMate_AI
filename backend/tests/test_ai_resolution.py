@@ -16,6 +16,9 @@ def test_supervisor_routes_to_specialists_with_validated_handoff_contract():
     assert INTENT_AGENT["GET_GROUP_BALANCE"] == "balance"
     assert INTENT_AGENT["GET_EXPENSE_HISTORY"] == "insights"
     assert INTENT_AGENT["GENERAL_QUESTION"] == "knowledge"
+    assert INTENT_AGENT["GREETING"] == "social"
+    assert INTENT_AGENT["SMALL_TALK"] == "social"
+    assert INTENT_AGENT["OUT_OF_SCOPE"] == "boundary"
     assert all(persona["instructions"] and persona["tools"] for persona in AGENT_PERSONAS.values())
 
     task = AgentTask(agent="expense", intent="CREATE_EXPENSE", user_text="Add dinner")

@@ -5,6 +5,7 @@ import { api, ApiError } from '../services/api'
 import { ErrorState } from '../components/ui/Feedback'
 import { useAuth } from '../app/auth'
 import { useToast } from '../components/ui/ToastProvider'
+import { ThemeToggle } from '../components/ui/ThemeToggle'
 
 type AuthMode = 'login' | 'register' | 'forgot' | 'reset-code' | 'new-password' | 'verify'
 type CredentialMode = 'login' | 'register' | 'verify'
@@ -27,6 +28,7 @@ function CredentialAuthPage({ mode }: { mode: CredentialMode }) {
   const [busy, setBusy] = useState(false)
   const submitting = useRef(false)
   const [error, setError] = useState('')
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const toast = useToast()
   const [params] = useSearchParams()
   const location = useLocation()
@@ -61,28 +63,42 @@ function CredentialAuthPage({ mode }: { mode: CredentialMode }) {
     event.preventDefault()
     if (submitting.current) return
     setError('')
+    setFieldErrors({})
     const form = new FormData(event.currentTarget)
     const values = Object.fromEntries(form.entries())
-    if (mode === 'register' && values.password !== values.confirm_password) {
-      setError('Passwords do not match.')
-      return
+    const issues: Record<string, string> = {}
+    if (mode === 'login' || mode === 'register') {
+      const email = String(values.email || '').trim()
+      if (!email) issues.email = 'Enter your email.'
+      else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) issues.email = 'Enter a valid email address.'
+      if (!String(values.password || '')) issues.password = 'Enter your password.'
+      else if (String(values.password).length < 6) issues.password = 'Password must be at least 6 characters.'
     }
-    if (mode === 'register' && String(values.password || '').length < 6) {
-      setError('Password must be at least 6 characters.')
+    if (mode === 'register') {
+      const name = String(values.name || '').trim()
+      const username = String(values.username || '').trim()
+      if (!name) issues.name = 'Enter your name.'
+      else if (name.length > 100) issues.name = 'Name is too long.'
+      if (username.length < 3 || username.length > 30) issues.username = 'Username must be 3–30 characters.'
+      else if (!/^[A-Za-z0-9_]+$/.test(username)) issues.username = 'Use letters, numbers, and underscores only.'
+      if (values.password !== values.confirm_password) issues.confirm_password = 'Passwords do not match.'
+    }
+    if (Object.keys(issues).length) {
+      setFieldErrors(issues)
       return
     }
     submitting.current = true
     setBusy(true)
     try {
       if (mode === 'login') {
-        const session = await api.post<{ data?: { access_token?: string } }>(current.path, values)
+        const session = await api.post<{ data?: { access_token?: string } }>(current.path, { ...values, email: String(values.email).trim().toLowerCase() })
         if (!session.data?.access_token) throw new ApiError('We couldn’t sign you in. Please try again.')
         auth.startSession(session.data.access_token)
         navigate('/app')
         return
       }
       const payload = mode === 'register'
-        ? { display_name: values.name, username: values.username, email: values.email, password: values.password }
+        ? { display_name: String(values.name).trim(), username: String(values.username).trim(), email: String(values.email).trim().toLowerCase(), password: values.password }
         : mode === 'verify'
         ? { email: values.email, code: values.code }
           : values
@@ -100,7 +116,11 @@ function CredentialAuthPage({ mode }: { mode: CredentialMode }) {
         navigate('/login')
       }
     } catch (cause) {
-      toast.error(cause instanceof ApiError ? cause.message : 'The request could not be completed.')
+      const message = cause instanceof ApiError ? cause.message : 'The request could not be completed.'
+      if (mode === 'login' && cause instanceof ApiError && cause.status === 401) setFieldErrors({ password: 'Email or password is incorrect.' })
+      else if (mode === 'register' && cause instanceof ApiError && cause.status === 409) setError('An account with these details already exists. Try signing in or use different details.')
+      else if (mode === 'register' || mode === 'login') setError(message)
+      else toast.error(message)
     } finally {
       submitting.current = false
       setBusy(false)
@@ -108,17 +128,17 @@ function CredentialAuthPage({ mode }: { mode: CredentialMode }) {
   }
 
   return <main className="auth-page">
-    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><Link className="text-button" to="/">Back to home</Link></div>
+    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div className="auth-topline-actions"><ThemeToggle/><Link className="text-button" to="/">Back to home</Link></div></div>
     <section className="auth-panel">
       <p className="eyebrow">Your shared money, in order</p><h1>{current.title}</h1><p className="auth-note">{current.note}</p>
       <form onSubmit={submit} className="form-stack" noValidate>
-        {mode === 'register' && <Field name="name" label="Full name" autoComplete="name" required />}
-        {mode === 'register' && <Field name="username" label="Username" autoComplete="username" required hint="Used by group members to find you." />}
-        {(mode === 'login' || mode === 'register') && <Field name="email" label="Email address" type="email" autoComplete="email" required />}
+        {mode === 'register' && <Field name="name" label="Full name" autoComplete="name" required maxLength={100} error={fieldErrors.name} onChange={() => setFieldErrors(current => ({ ...current, name: '' }))} />}
+        {mode === 'register' && <Field name="username" label="Username" autoComplete="username" required minLength={3} maxLength={30} pattern="[A-Za-z0-9_]+" hint="Used by group members to find you." error={fieldErrors.username} onChange={() => setFieldErrors(current => ({ ...current, username: '' }))} />}
+        {(mode === 'login' || mode === 'register') && <Field name="email" label="Email address" type="email" autoComplete="email" required error={fieldErrors.email} onChange={() => setFieldErrors(current => ({ ...current, email: '' }))} />}
         {mode === 'verify' && <Field name="email" label="Email address" type="email" autoComplete="email" required defaultValue={params.get('email') || ''} />}
         {mode === 'verify' && <Field name="code" label="Six-digit code" inputMode="numeric" autoComplete="one-time-code" minLength={6} maxLength={6} pattern="[0-9]{6}" required />}
-        {(mode === 'login' || mode === 'register') && <div className="field-wrap"><div className="field-label-row"><label htmlFor="password">Password</label>{mode === 'login' && <Link to="/forgot-password" className="text-button">Forgot password?</Link>}</div><div className="password-control"><input id="password" name="password" type={visible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={mode === 'login' ? undefined : 6} required aria-describedby="password-hint" /><button type="button" className="password-toggle" onClick={() => setVisible(!visible)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={17} /> : <Eye size={17} />}</button></div>{mode === 'register' && <small id="password-hint" className="field-hint">Use at least 6 characters.</small>}</div>}
-        {mode === 'register' && <div className="field-wrap"><label htmlFor="confirm_password">Confirm password</label><div className="password-control"><input id="confirm_password" name="confirm_password" type={visible ? 'text' : 'password'} autoComplete="new-password" required /><button type="button" className="password-toggle" onClick={() => setVisible(value => !value)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={17}/> : <Eye size={17}/>}</button></div></div>}
+        {(mode === 'login' || mode === 'register') && <div className="field-wrap"><div className="field-label-row"><label htmlFor="password">Password</label>{mode === 'login' && <Link to="/forgot-password" className="text-button">Forgot password?</Link>}</div><div className="password-control"><input id="password" name="password" type={visible ? 'text' : 'password'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={6} required aria-describedby={mode === 'register' ? 'password-error password-hint' : 'password-error'} aria-invalid={Boolean(fieldErrors.password)} onChange={() => setFieldErrors(current => ({ ...current, password: '' }))} /><button type="button" className="password-toggle" onClick={() => setVisible(!visible)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={17} /> : <Eye size={17} />}</button></div>{fieldErrors.password && <small id="password-error" className="field-error" role="alert">{fieldErrors.password}</small>}{mode === 'register' && <small id="password-hint" className="field-hint">Use at least 6 characters.</small>}</div>}
+        {mode === 'register' && <div className="field-wrap"><label htmlFor="confirm_password">Confirm password</label><div className="password-control"><input id="confirm_password" name="confirm_password" type={visible ? 'text' : 'password'} autoComplete="new-password" required aria-invalid={Boolean(fieldErrors.confirm_password)} onChange={() => setFieldErrors(current => ({ ...current, confirm_password: '' }))} /><button type="button" className="password-toggle" onClick={() => setVisible(value => !value)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? <EyeOff size={17}/> : <Eye size={17}/>}</button></div>{fieldErrors.confirm_password && <small className="field-error" role="alert">{fieldErrors.confirm_password}</small>}</div>}
         {error && <ErrorState message={error} />}
         <button className="button button-primary button-full" disabled={busy} aria-busy={busy}>{busy ? (mode === 'register' ? 'Creating account…' : 'Please wait…') : current.submit}</button>
       </form>
@@ -162,7 +182,7 @@ function ForgotPasswordPage() {
   }
 
   return <main className="auth-page">
-    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><Link className="text-button" to="/login">Back to Login</Link></div>
+    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div className="auth-topline-actions"><ThemeToggle/><Link className="text-button" to="/login">Back to Login</Link></div></div>
     <section className="auth-panel">
       <p className="eyebrow">Account recovery</p><h1>Forgot password?</h1>
       {notice && <p className="field-hint" role="status">{notice}</p>}
@@ -224,7 +244,7 @@ function PasswordResetCodePage() {
 
   if (!email) return <main className="auth-page" aria-live="polite">Opening password recovery…</main>
   return <main className="auth-page">
-    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><Link className="text-button" to="/forgot-password">Back</Link></div>
+    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div className="auth-topline-actions"><ThemeToggle/><Link className="text-button" to="/forgot-password">Back</Link></div></div>
     <section className="auth-panel">
       <p className="eyebrow">Password recovery · Step 2 of 3</p><h1>Enter your code</h1>
       <p className="auth-note">We sent a six-digit code to {maskEmail(email)}.</p>
@@ -309,7 +329,7 @@ function NewPasswordPage() {
   </section></main>
   if (!authorized) return <main className="auth-page"><section className="auth-panel"><ErrorState message={error || 'A valid password-reset session is required.'} /><button className="button button-outline" onClick={() => void checkSession()}>Try again</button></section></main>
   return <main className="auth-page">
-    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link></div>
+    <div className="auth-topline"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div className="auth-topline-actions"><ThemeToggle/></div></div>
     <section className="auth-panel">
       <p className="eyebrow">Password recovery · Step 3 of 3</p><h1>Choose a new password</h1>
       <form onSubmit={submit} className="form-stack" noValidate>
@@ -327,13 +347,13 @@ function maskEmail(email: string) {
   return `${local.slice(0, 1)}***@${domain}`
 }
 
-function Field({ name, label, type = 'text', hint, ...props }: InputHTMLAttributes<HTMLInputElement> & { name: string; label: string; hint?: string }) {
+function Field({ name, label, type = 'text', hint, error, ...props }: InputHTMLAttributes<HTMLInputElement> & { name: string; label: string; hint?: string; error?: string }) {
   const id = name
-  return <div className="field-wrap"><label htmlFor={id}>{label}</label><input id={id} name={name} type={type} {...props} />{hint && <small className="field-hint">{hint}</small>}</div>
+  return <div className="field-wrap"><label htmlFor={id}>{label}</label><input id={id} name={name} type={type} aria-invalid={Boolean(error)} aria-describedby={error ? `${id}-error` : undefined} {...props} />{error && <small id={`${id}-error`} className="field-error" role="alert">{error}</small>}{hint && <small className="field-hint">{hint}</small>}</div>
 }
 
 export function LandingPage() {
-  return <main className="landing-page"><header className="landing-nav"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div><Link to="/login" className="text-button">Sign in</Link><Link to="/signup" className="button button-primary">Get started</Link></div></header><section className="landing-hero"><p className="eyebrow">Shared expenses, made clear</p><h1>Good groups deserve<br />clearer money.</h1><p>Keep group expenses, balances, and settlements in one calm place. SplitMate helps everyone see what was paid and what is still owed.</p><div className="hero-actions"><Link to="/signup" className="button button-primary">Create an account</Link><Link to="/login" className="button button-outline">Sign in</Link></div><div className="hero-footnote"><span className="trust-dot" /> No AI required. No automatic currency conversion.</div></section><section className="landing-features"><article><span className="feature-number">01</span><h2>Know where you stand</h2><p>See group balances by currency, with pending payments kept separate from confirmed settlements.</p></article><article><span className="feature-number">02</span><h2>Keep every split clear</h2><p>Review who paid, who participated, and how an expense was divided.</p></article><article><span className="feature-number">03</span><h2>Settle with confidence</h2><p>Record a payment and let the recipient confirm it before balances change.</p></article></section><footer className="landing-footer">SplitMate is for organizing shared expenses. It does not move money.</footer></main>
+  return <main className="landing-page"><header className="landing-nav"><Link to="/" className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /></span><span>splitmate</span></Link><div><ThemeToggle/><Link to="/login" className="text-button">Sign in</Link><Link to="/signup" className="button button-primary">Get started</Link></div></header><section className="landing-hero"><p className="eyebrow">Shared expenses, made clear</p><h1>Good groups deserve<br />clearer money.</h1><p>Keep group expenses, balances, and settlements in one calm place. SplitMate helps everyone see what was paid and what is still owed.</p><div className="hero-actions"><Link to="/signup" className="button button-primary">Create an account</Link><Link to="/login" className="button button-outline">Sign in</Link></div><div className="hero-footnote"><span className="trust-dot" /> No AI required. No automatic currency conversion.</div></section><section className="landing-features"><article><span className="feature-number">01</span><h2>Know where you stand</h2><p>See group balances by currency, with pending payments kept separate from confirmed settlements.</p></article><article><span className="feature-number">02</span><h2>Keep every split clear</h2><p>Review who paid, who participated, and how an expense was divided.</p></article><article><span className="feature-number">03</span><h2>Settle with confidence</h2><p>Record a payment and let the recipient confirm it before balances change.</p></article></section><footer className="landing-footer">SplitMate is for organizing shared expenses. It does not move money.</footer></main>
 }
 
 export function NotFoundPage() {

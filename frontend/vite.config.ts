@@ -16,6 +16,7 @@ export default defineConfig(({ mode }) => {
           target: apiTarget,
           changeOrigin: true,
           secure: true,
+          ws: true,
         },
       },
     },
@@ -23,6 +24,7 @@ export default defineConfig(({ mode }) => {
       environment: 'jsdom',
       setupFiles: ['./src/test/setup.ts'],
       clearMocks: true,
+      include: ['src/**/*.{test,spec}.{ts,tsx}'],
     },
   }
 })

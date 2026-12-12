@@ -48,9 +48,10 @@ def test_autopay_approval_controls_generation_and_reminder_idempotency(monkeypat
         created = client.post(f"/api/v1/groups/{group_id}/autopays", headers=alice_headers, json={
             "description": "Internet", "amount": "1200.00", "currency": "INR", "payer_user_id": str(alice_id),
             "split_type": "equal", "splits": [{"user_id": str(alice_id), "amount": "0"}, {"user_id": str(bob_id), "amount": "0"}],
-            "frequency": "monthly", "repeat_interval": 1, "start_date": schedule_date.isoformat(), "timezone": "Asia/Kolkata",
+            "frequency": "monthly", "repeat_interval": 1, "start_date": schedule_date.isoformat(), "timezone": "Asia/Calcutta",
         })
         assert created.status_code == 201, created.text
+        assert created.json()["data"]["timezone"] == "Asia/Kolkata"
         autopay_id = UUID(created.json()["data"]["id"])
         invitation = next(item for item in client.get("/api/v1/notifications", headers=bob_headers).json()["data"]
             if item["related_entity_id"] == str(autopay_id))

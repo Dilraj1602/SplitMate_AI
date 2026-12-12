@@ -101,7 +101,10 @@ class JoinCode(Base):
 
 class JoinRequest(Base):
     __tablename__ = "join_requests"
-    __table_args__ = (UniqueConstraint("invite_link_id", "user_id", name="uq_join_requests_link_user"),)
+    __table_args__ = (
+        UniqueConstraint("invite_link_id", "user_id", name="uq_join_requests_link_user"),
+        Index("ix_join_requests_group_status_created", "group_id", "status", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     invite_link_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invite_links.id", ondelete="CASCADE"), nullable=False)
@@ -118,6 +121,12 @@ class Expense(Base):
     __table_args__ = (
         UniqueConstraint("group_id", "created_by_user_id", "idempotency_key", name="uq_expenses_idempotency"),
         Index("ix_expenses_group_date", "group_id", "expense_date"),
+        Index(
+            "ix_expenses_active_group_date",
+            "group_id", "expense_date", "created_at",
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -151,6 +160,7 @@ class Settlement(Base):
     __table_args__ = (
         UniqueConstraint("group_id", "created_by_user_id", "idempotency_key", name="uq_settlements_idempotency"),
         Index("ix_settlements_group_status", "group_id", "status"),
+        Index("ix_settlements_group_created", "group_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -168,7 +178,10 @@ class Settlement(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
-    __table_args__ = (Index("ix_notifications_user_read_created", "user_id", "is_read", "created_at"),)
+    __table_args__ = (
+        Index("ix_notifications_user_read_created", "user_id", "is_read", "created_at"),
+        Index("ix_notifications_user_created", "user_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
@@ -209,6 +222,15 @@ class AIConversation(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
 
+class AIUserMemory(Base):
+    """Explicit, user-controlled long-term assistant preferences."""
+    __tablename__ = "ai_user_memory"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    preferred_group_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("groups.id", ondelete="SET NULL"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
 class AIMessage(Base):
     __tablename__ = "ai_messages"
     __table_args__ = (Index("ix_ai_messages_conversation_created", "conversation_id", "created_at"),)
@@ -239,6 +261,7 @@ class AIPendingAction(Base):
 
 class RecurringAutopay(Base):
     __tablename__ = "recurring_autopays"
+    __table_args__ = (Index("ix_recurring_autopays_status_next_date", "status", "next_payment_date"),)
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     group_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
     created_by_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)

@@ -1,11 +1,11 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
-import { api, ApiError } from '../services/api'
+import { api, ApiError, setAccessToken } from '../services/api'
 import { AIAssistantPage } from './AIAssistantPage'
 
-afterEach(() => { cleanup(); vi.restoreAllMocks() })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setAccessToken(undefined) })
 
 function renderAssistant() {
   vi.spyOn(api, 'get').mockResolvedValue({ data: [] } as never)
@@ -13,6 +13,24 @@ function renderAssistant() {
 }
 
 describe('AI assistant', () => {
+  it('sends on Enter and preserves a newline on Shift+Enter', async () => {
+    const post = vi.spyOn(api, 'post').mockResolvedValueOnce({ data: { conversation_id: 'conversation-enter', message: 'Received.' } } as never)
+    renderAssistant()
+    const user = userEvent.setup()
+    const textarea = screen.getByLabelText('Message the assistant')
+
+    await user.type(textarea, 'First line')
+    await user.keyboard('{Shift>}{Enter}{/Shift}')
+    expect(textarea).toHaveValue('First line\n')
+    await user.type(textarea, 'Second line')
+    await user.keyboard('{Enter}')
+
+    expect(await screen.findByText('Received.')).toBeInTheDocument()
+    expect(post).toHaveBeenCalledOnce()
+    expect(post).toHaveBeenCalledWith('/ai/chat', { message: 'First line\nSecond line', conversation_id: undefined })
+    expect(textarea).toHaveValue('')
+  })
+
   it('sends a chat message, displays clarification, prepares a preview, and confirms the saved result', async () => {
     const post = vi.spyOn(api, 'post')
       .mockResolvedValueOnce({ data: { conversation_id: 'conversation-1', message: 'Which group should I use?', missing_fields: ['group'] } } as never)
@@ -54,27 +72,60 @@ describe('AI assistant', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Ollama is unavailable.')
   })
 
-  it('transcribes a recording into the editable message box', async () => {
-    class FakeRecorder {
-      state = 'inactive'
-      mimeType = 'audio/webm'
-      ondataavailable?: (event: { data: Blob }) => void
-      onstop?: () => void
-      stream = { getTracks: () => [{ stop: vi.fn() }] }
-      start() { this.state = 'recording' }
-      stop() {
-        this.ondataavailable?.({ data: new Blob(['audio'], { type: this.mimeType }) })
-        this.state = 'inactive'
-        this.onstop?.()
+  it('streams interim transcript into chat and leaves the final words editable', async () => {
+    type SocketListener = (event: Event) => void
+    class FakeWebSocket {
+      static OPEN = 1
+      static CLOSING = 2
+      static latest: FakeWebSocket
+      readyState = 0
+      sent: Array<string | ArrayBuffer | Blob | ArrayBufferView> = []
+      onmessage: ((event: MessageEvent) => void) | null = null
+      onerror: ((event: Event) => void) | null = null
+      onclose: ((event: CloseEvent) => void) | null = null
+      listeners = new Map<string, SocketListener[]>()
+      constructor(_url: string, _protocols: string[]) {
+        FakeWebSocket.latest = this
+        queueMicrotask(() => {
+          this.readyState = FakeWebSocket.OPEN
+          this.onopen?.(new Event('open'))
+          this.listeners.get('open')?.forEach(listener => listener(new Event('open')))
+        })
       }
+      onopen: ((event: Event) => void) | null = null
+      addEventListener(type: string, listener: SocketListener) { this.listeners.set(type, [...(this.listeners.get(type) || []), listener]) }
+      send(data: string | ArrayBuffer | Blob | ArrayBufferView) { this.sent.push(data) }
+      close() { this.readyState = 3; this.onclose?.(new CloseEvent('close')); this.listeners.get('close')?.forEach(listener => listener(new CloseEvent('close'))) }
+      emit(payload: object) { this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent) }
     }
-    vi.stubGlobal('MediaRecorder', FakeRecorder)
+    class FakeAudioContext {
+      sampleRate = 16_000
+      state: AudioContextState = 'running'
+      audioWorklet = { addModule: vi.fn().mockResolvedValue(undefined) }
+      createMediaStreamSource() { return { connect: vi.fn(), disconnect: vi.fn() } }
+      resume() { return Promise.resolve() }
+      close() { this.state = 'closed'; return Promise.resolve() }
+    }
+    class FakeAudioWorkletNode {
+      port = { onmessage: null as ((event: MessageEvent) => void) | null, postMessage: (data: unknown) => { if ((data as { type?: string }).type === 'flush') this.port.onmessage?.({ data: { type: 'flushed' } } as MessageEvent) } }
+      connect = vi.fn()
+      disconnect = vi.fn()
+    }
+    setAccessToken('voice-test-token')
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    vi.stubGlobal('AudioContext', FakeAudioContext)
+    vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode)
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] }) } })
-    vi.spyOn(api, 'upload').mockResolvedValue({ data: { transcript: 'I paid 1200 rupees for dinner.' } } as never)
     renderAssistant()
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Record voice' }))
+    expect(await screen.findByText('Speak now…')).toBeInTheDocument()
+    await act(async () => FakeWebSocket.latest.emit({ type: 'partial', text: 'I paid twelve hundred rupees' }))
+    expect(screen.getByText('I paid twelve hundred rupees')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Stop recording' }))
+    expect(FakeWebSocket.latest.sent).toContain(JSON.stringify({ type: 'start', sample_rate: 16_000 }))
+    expect(FakeWebSocket.latest.sent).toContain(JSON.stringify({ type: 'stop' }))
+    await act(async () => FakeWebSocket.latest.emit({ type: 'final', text: 'I paid 1200 rupees for dinner.' }))
     expect(await screen.findByLabelText('Message the assistant')).toHaveValue('I paid 1200 rupees for dinner.')
     expect(screen.getByText('Transcript is editable. Review it before sending.')).toBeInTheDocument()
   })

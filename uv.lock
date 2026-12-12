@@ -2077,12 +2077,15 @@ dependencies = [
     { name = "langchain-ollama" },
     { name = "langgraph" },
     { name = "langsmith" },
+    { name = "numpy" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pwdlib", extra = ["argon2"] },
     { name = "pydantic-settings" },
     { name = "pyjwt" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "sqlalchemy" },
+    { name = "tzdata" },
 ]
 
 [package.metadata]
@@ -2099,12 +2102,15 @@ requires-dist = [
     { name = "langchain-ollama", specifier = ">=1.0,<2.0" },
     { name = "langgraph", specifier = ">=1.2.16" },
     { name = "langsmith", specifier = ">=0.14.12" },
+    { name = "numpy", specifier = ">=1.26" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
     { name = "pwdlib", extras = ["argon2"], specifier = ">=0.3.1" },
     { name = "pydantic-settings", specifier = ">=2.16.1" },
     { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "sqlalchemy", specifier = ">=2.1.6" },
+    { name = "tzdata", specifier = ">=2026.5" },
 ]
 
 [[package]]

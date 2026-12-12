@@ -34,10 +34,15 @@ def get_current_user(
 ) -> User:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Authentication is required.", headers={"WWW-Authenticate": "Bearer"})
+    return get_user_from_access_token(credentials.credentials, db)
+
+
+def get_user_from_access_token(token: str, db: Session) -> User:
+    """Resolve an authenticated user from an access token for HTTP and WebSocket routes."""
     if not settings.secret_key:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication is not configured.")
     try:
-        payload = jwt.decode(credentials.credentials, settings.secret_key, algorithms=["HS256"])
+        payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
         user_id = uuid.UUID(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError) as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "The access token is invalid or expired.", headers={"WWW-Authenticate": "Bearer"}) from exc
