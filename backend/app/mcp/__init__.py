@@ -1,0 +1,1 @@
+"""SplitMate MCP server integration."""

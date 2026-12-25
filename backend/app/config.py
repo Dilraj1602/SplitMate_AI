@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None
     langfuse_base_url: str = "https://cloud.langfuse.com"
+    mcp_enabled: bool = True
+    mcp_server_url: str = "http://localhost:8000/mcp/"
+    mcp_timeout_seconds: int = Field(default=10, ge=1, le=120)
+    mcp_knowledge_enabled: bool = False
+    a2a_enabled: bool = False
+    a2a_public_url: str = "http://localhost:8000/a2a/"
     whisper_model: str = "tiny"
 
     model_config = SettingsConfigDict(

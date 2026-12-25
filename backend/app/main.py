@@ -13,6 +13,7 @@ from backend.app.db.session import engine
 from backend.app.api.v1.router import router as api_v1_router
 from backend.app.services.autopay import process_autopays
 from backend.app.services.observability import flush_traces
+from backend.app.mcp.server import mcp, mcp_app
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,11 @@ async def lifespan(_: FastAPI):
 
     task = asyncio.create_task(run_scheduler())
     try:
-        yield
+        if settings.mcp_enabled:
+            async with mcp.session_manager.run():
+                yield
+        else:
+            yield
     finally:
         stopped.set()
         await task
@@ -59,6 +64,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(api_v1_router, prefix="/api/v1")
+if settings.mcp_enabled:
+    app.mount("/mcp", mcp_app)
+if settings.a2a_enabled:
+    from backend.app.a2a.server import build_a2a_app
+
+    app.mount("/a2a", build_a2a_app())
 configure_cors_middleware(app, settings.effective_cors_origins)
 
 

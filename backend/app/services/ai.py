@@ -1,4 +1,5 @@
 """LangGraph based, authorization-scoped SplitMate command interpretation."""
+import asyncio
 import json
 import logging
 import math
@@ -24,6 +25,7 @@ from backend.app.services.ai_queries import get_personal_balances, get_group_bal
 from backend.app.services.ai_actions import create_pending_action
 from backend.app.guardrails.validation import validate_message, validate_response
 from backend.app.agents.registry import AGENT_PERSONAS
+from backend.app.agents.routing import GRAPH_AGENTS, INTENT_AGENT, SPECIALIST_NODES, route_to_specialist
 from backend.app.models import AIPendingAction, Expense, ExpenseSplit, Group, Membership, Settlement, User
 from backend.app.api.v1.endpoints.product import _group_net_balances, _money, _pairwise_outstanding, _serialize_expense, _serialize_settlement, _split_amounts, _validate_members
 from backend.app.schemas.product import ExpenseCreate, GroupCreate
@@ -111,18 +113,6 @@ class AgentResult(BaseModel):
     error: str | None = None
     recommended_agent: AgentName | None = None
     tool_results: list[dict] = Field(default_factory=list)
-
-
-# Routing is code-owned and closed over the supported intent enum. Persona YAML
-# supplies instructions and response wording, never routing or executable tools.
-INTENT_AGENT = {
-    "CREATE_GROUP": "group_member",
-    "CREATE_EXPENSE": "expense", "UPDATE_EXPENSE": "expense", "DELETE_EXPENSE": "expense",
-    "GET_PERSONAL_BALANCE": "balance", "GET_GROUP_BALANCE": "balance",
-    "GET_EXPENSE_HISTORY": "insights", "CREATE_SETTLEMENT": "settlement",
-    "GENERAL_QUESTION": "knowledge", "GREETING": "social", "SMALL_TALK": "social", "OUT_OF_SCOPE": "boundary", "CLARIFICATION_REQUIRED": "supervisor",
-    "UNSUPPORTED_ACTION": "supervisor",
-}
 
 
 class AIState(TypedDict, total=False):
@@ -487,14 +477,13 @@ def build_graph(
     graph = StateGraph(AIState)
     graph.add_node("resolve_user_context", resolve_context)
     graph.add_node("supervisor_route", classify)
-    for agent_name in ("social", "boundary", "expense", "group_member", "balance", "settlement", "insights", "knowledge", "voice", "supervisor"):
+    for agent_name in GRAPH_AGENTS:
         graph.add_node(f"{agent_name}_specialist", specialist(agent_name))
     graph.add_node("supervisor_finalize", supervisor_finalize)
     graph.set_entry_point("resolve_user_context")
     graph.add_edge("resolve_user_context", "supervisor_route")
-    graph.add_conditional_edges("supervisor_route", lambda state: f"{state['assigned_agent']}_specialist",
-        {f"{name}_specialist": f"{name}_specialist" for name in AGENT_PERSONAS if name != "supervisor"} | {"supervisor_specialist": "supervisor_specialist"})
-    for agent_name in AGENT_PERSONAS:
+    graph.add_conditional_edges("supervisor_route", route_to_specialist, SPECIALIST_NODES)
+    for agent_name in GRAPH_AGENTS:
         graph.add_edge(f"{agent_name}_specialist", "supervisor_finalize")
     graph.add_edge("supervisor_finalize", END)
     return graph.compile()
@@ -612,6 +601,13 @@ def _tokens(text: str) -> list[str]:
 def _answer_knowledge_question(question: str, intent: str) -> dict:
     """Retrieve allowlisted help with BM25, then generate an answer with verified citations."""
     chunks = _help_chunks()
+    if settings.mcp_knowledge_enabled:
+        try:
+            remote_chunks = asyncio.run(_search_mcp_help(question[:500]))
+            if remote_chunks:
+                chunks = tuple(("README.md", chunk) for chunk in remote_chunks)
+        except Exception as exc:
+            log.warning("MCP help lookup failed, using local documents: %s", type(exc).__name__)
     query_terms = Counter(_tokens(question))
     if not query_terms or not chunks:
         return {"message": "I couldn’t find that in the available SplitMate help documents. Ask about groups, expenses, balances, settlements, or the assistant setup.", "intent": intent, "sources": []}
@@ -655,6 +651,14 @@ def _answer_knowledge_question(question: str, intent: str) -> dict:
         valid_sources = list(dict.fromkeys(source for source, _ in relevant))
         content = f"{content}\n\nSources: " + ", ".join(f"[{source}]" for source in valid_sources)
     return {"message": content, "intent": intent, "sources": valid_sources}
+
+
+async def _search_mcp_help(question: str) -> list[str]:
+    from mcp.types import TextContent
+    from backend.app.mcp.client import MCPClient
+
+    result = await MCPClient().call_tool("search_help", {"query": question})
+    return [item.text for item in result.content if isinstance(item, TextContent) and item.text]
 
 
 def _resolve_group(db: Session, user_id: UUID, name: str | None):

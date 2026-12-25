@@ -1,5 +1,7 @@
 # SplitMate AI
 
+See [AI integrations](docs/AI_INTEGRATIONS.md) for LangGraph, Langfuse, MCP and A2A configuration and current capabilities.
+
 SplitMate AI helps a group record shared expenses, split costs, track who owes whom, and record settlements. It includes email based account verification and an optional AI assistant for expense workflows.
 
 ## What is in the project?

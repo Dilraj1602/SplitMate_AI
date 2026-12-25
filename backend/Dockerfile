@@ -17,6 +17,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY --chown=app:app backend ./backend
+COPY --chown=app:app README.md ./README.md
 COPY --chown=app:app main.py ./main.py
 
 USER app
