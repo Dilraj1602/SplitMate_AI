@@ -3,6 +3,7 @@
 from langchain_ollama import ChatOllama
 
 from backend.app.config import settings
+from backend.app.services.observability import observe
 
 
 def get_model():
@@ -15,7 +16,15 @@ def get_model():
 
 def generate(messages):
     """Invoke the configured model and return its LangChain message."""
-    return get_model().invoke(messages)
+    with observe("llm.generate", as_type="generation", model=settings.ollama_model) as generation:
+        response = get_model().invoke(messages)
+        usage = getattr(response, "usage_metadata", None) or {}
+        if generation and usage:
+            try:
+                generation.update(usage_details={key: usage[key] for key in ("input", "output", "total") if key in usage})
+            except Exception:
+                pass
+        return response
 
 
 def generate_structured(messages, schema):
@@ -23,4 +32,6 @@ def generate_structured(messages, schema):
     model = get_model().with_structured_output(schema).with_retry(
         stop_after_attempt=max(1, settings.ai_max_retries + 1)
     )
-    return model.invoke(messages)
+    with observe("llm.structured", as_type="generation", model=settings.ollama_model,
+                 metadata={"schema": schema.__name__}):
+        return model.invoke(messages)

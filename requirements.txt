@@ -26,6 +26,8 @@ av==18.1.0
     # via
     #   faster-whisper
     #   splitmateai
+backoff==2.2.1
+    # via langfuse
 certifi==2026.10.19
     # via
     #   httpcore
@@ -106,6 +108,7 @@ httpx==0.28.1
     #   fastapi-cloud-cli
     #   groq
     #   langchain-core
+    #   langfuse
     #   langgraph-sdk
     #   ollama
     #   splitmateai
@@ -154,6 +157,8 @@ langchain-protocol==0.0.20
     # via
     #   langchain-core
     #   langgraph-sdk
+langfuse==4.18.0
+    # via splitmateai
 langgraph==1.2.16
     # via
     #   langchain
@@ -184,6 +189,7 @@ numpy==2.5.4
     # via
     #   ctranslate2
     #   onnxruntime
+    #   splitmateai
 ollama==0.6.3
     # via langchain-ollama
 onnxruntime==1.31.1
@@ -191,6 +197,7 @@ onnxruntime==1.31.1
 opentelemetry-api==1.45.1
     # via
     #   fastapi
+    #   langfuse
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
@@ -202,7 +209,9 @@ opentelemetry-exporter-otlp-common==0.66b1
 opentelemetry-exporter-otlp-proto-common==1.45.1
     # via opentelemetry-exporter-otlp-proto-http
 opentelemetry-exporter-otlp-proto-http==1.45.1
-    # via fastapi
+    # via
+    #   fastapi
+    #   langfuse
 opentelemetry-proto==1.45.1
     # via
     #   opentelemetry-exporter-otlp-proto-common
@@ -210,6 +219,7 @@ opentelemetry-proto==1.45.1
 opentelemetry-sdk==1.45.1
     # via
     #   fastapi
+    #   langfuse
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-http
 opentelemetry-semantic-conventions==0.66b1
@@ -224,6 +234,7 @@ packaging==26.3
     # via
     #   huggingface-hub
     #   langchain-core
+    #   langfuse
     #   langsmith
     #   onnxruntime
     #   pytest
@@ -249,6 +260,7 @@ pydantic==2.14.1
     #   groq
     #   langchain
     #   langchain-core
+    #   langfuse
     #   langgraph
     #   langsmith
     #   ollama
@@ -281,6 +293,7 @@ pyyaml==6.0.3
     #   ctranslate2
     #   huggingface-hub
     #   langchain-core
+    #   splitmateai
     #   uvicorn
 requests==2.34.2
     # via
@@ -339,6 +352,7 @@ typing-extensions==4.16.0
     #   huggingface-hub
     #   langchain-core
     #   langchain-protocol
+    #   langfuse
     #   langsmith
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
@@ -356,8 +370,10 @@ typing-inspection==0.4.4
     #   fastapi
     #   pydantic
     #   pydantic-settings
-tzdata==2026.5 ; sys_platform == 'win32'
-    # via psycopg
+tzdata==2026.5
+    # via
+    #   psycopg
+    #   splitmateai
 urllib3==2.8.0
     # via
     #   requests
@@ -380,6 +396,8 @@ websockets==16.1.1
     #   langgraph-sdk
     #   langsmith
     #   uvicorn
+wrapt==2.5.2
+    # via langfuse
 xxhash==4.0.2
     # via
     #   langgraph

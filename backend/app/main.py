@@ -12,6 +12,7 @@ from backend.app.config import settings
 from backend.app.db.session import engine
 from backend.app.api.v1.router import router as api_v1_router
 from backend.app.services.autopay import process_autopays
+from backend.app.services.observability import flush_traces
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ async def lifespan(_: FastAPI):
     finally:
         stopped.set()
         await task
+        await asyncio.to_thread(flush_traces)
 
 app = FastAPI(
     title="SplitMate AI API",

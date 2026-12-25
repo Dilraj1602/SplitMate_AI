@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from backend.app.dependencies import get_current_user, get_db, get_user_from_access_token
 from backend.app.models import AIConversation, AIMessage, AIPendingAction, AIUserMemory, Group, Membership, User
 from backend.app.services.ai import build_graph, check_ollama, execute_pending, transcribe_audio, transcribe_pcm_audio, transcribe_pcm_window
+from backend.app.services.observability import observe
 
 router = APIRouter(prefix="/ai", tags=["AI assistant"])
 log = logging.getLogger(__name__)
@@ -194,7 +195,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db), user: User = Depen
     db.add(AIMessage(conversation_id=conversation.id, role="user", content=payload.message.strip()))
     db.commit()
     try:
-        output = build_graph(db, history, conversation.id, clarification_context, preferences).invoke({"user_text": payload.message.strip(), "authenticated_user_id": str(user.id)})
+        with observe("splitmate.chat", metadata={"conversation_id": str(conversation.id)}):
+            output = build_graph(db, history, conversation.id, clarification_context, preferences).invoke({"user_text": payload.message.strip(), "authenticated_user_id": str(user.id)})
         response = output["response"]
         db.add(AIMessage(conversation_id=conversation.id, role="assistant", content=json.dumps(response, ensure_ascii=False)))
         conversation.context = json.dumps({

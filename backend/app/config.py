@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     ai_temperature: float = Field(default=0, ge=0, le=2)
     ai_timeout_seconds: int = Field(default=60, ge=1, le=300)
     ai_max_retries: int = Field(default=2, ge=0, le=5)
+    langfuse_enabled: bool = False
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
     whisper_model: str = "tiny"
 
     model_config = SettingsConfigDict(
