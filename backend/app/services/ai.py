@@ -20,6 +20,9 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import settings
 from backend.app.services.llm import generate, generate_structured
+from backend.app.services.ai_queries import get_personal_balances, get_group_balances, get_expense_history
+from backend.app.services.ai_actions import create_pending_action
+from backend.app.guardrails.validation import validate_message, validate_response
 from backend.app.agents.registry import AGENT_PERSONAS
 from backend.app.models import AIPendingAction, Expense, ExpenseSplit, Group, Membership, Settlement, User
 from backend.app.api.v1.endpoints.product import _group_net_balances, _money, _pairwise_outstanding, _serialize_expense, _serialize_settlement, _split_amounts, _validate_members
@@ -154,6 +157,211 @@ def _looks_out_of_scope(text: str) -> bool:
     return any(re.search(pattern, normalized) for pattern in patterns)
 
 
+def create_group(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    name = parsed.get("name")
+    if not name:
+        return {"response": {"message": "What would you like to name the group?", "intent": intent, "missing_fields": ["name"]}}
+    group_payload = GroupCreate(name=name, description=parsed.get("description"))
+    from backend.app.api.v1.endpoints.product import create_group
+    owner = db.get(User, user_id)
+    created = create_group(group_payload, db, owner)
+    data = created["data"]
+    return {"response": {"message": f"Created the group {data['name']}.", "intent": intent, "data": data}}
+
+
+def personal_balances(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    items = get_personal_balances(db, user_id)
+    return {"response": {"message": "Here are your current balances by group.", "intent": intent, "data": items}}
+
+
+def group_balances(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    group = _preferred_group(db, user_id, user_preferences) if not parsed.get("group_name") else None
+    group, choices = (group, []) if group else _resolve_group(db, user_id, parsed.get("group_name"))
+    if not group:
+        return {"response": {"message": "Which group did you mean?", "intent": intent, "clarification_options": choices}}
+    items = get_group_balances(db, group)
+    return {"response": {"message": f"Current balances in {group.name}.", "intent": intent, "data": items}}
+
+
+def expense_history(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    group_name = parsed.get("group_name")
+    group_id = None
+    if group_name:
+        group, choices = _resolve_group(db, user_id, group_name)
+        if not group:
+            return {"response": {"message": "Which group did you mean?", "intent": intent, "clarification_options": choices}}
+        group_id = group.id
+    items = get_expense_history(db, user_id, group_id)
+    return {"response": {"message": f"Found {len(items)} recent expenses.", "intent": intent, "data": items}}
+
+
+def prepare_expense(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    required = [key for key in ("group_name", "amount") if not parsed.get(key)]
+    group, group_choices = _resolve_group(db, user_id, parsed.get("group_name")) if parsed.get("group_name") else (None, [])
+    if parsed.get("group_name") and group is None:
+        return {"response": {"message": "Choose a group from your groups.", "intent": intent, "missing_fields": required, "clarification_options": group_choices}}
+    if not parsed.get("group_name"):
+        group = _preferred_group(db, user_id, user_preferences)
+        if group:
+            required = [key for key in required if key != "group_name"]
+    if not parsed.get("group_name") and not group:
+        groups = _user_groups(db, user_id)
+        if len(groups) == 1:
+            group = groups[0]
+            required = [key for key in required if key != "group_name"]
+        elif len(groups) > 1: return {"response": {"message": "Which group should I use?", "intent": intent, "missing_fields": required + ["group_name"], "clarification_options": [{"id": str(g.id), "name": g.name} for g in groups]}}
+    if not group: required.append("group_name")
+    members = _members(db, group.id) if group else []
+    my_user = db.get(User, user_id)
+    payer_name = parsed.get("payer_name")
+    payer = _resolve_person(members, payer_name, user_id) if members and payer_name else (my_user if parsed.get("payer_is_user") is not False else None)
+    participant_names = [name.strip() for name in (parsed.get("participants") or []) if name and name.strip()]
+    # Resolve group membership from authorized DB context. The LLM never
+    # supplies IDs and failure to extract an "everyone" phrase is safe.
+    all_except_requested = parsed.get("participant_mode") == "all_except" or bool(re.search(r"\b(?:everyone|everybody|all\s+(?:active\s+)?members?)\s+except\b", state["user_text"], re.I))
+    all_members_requested = parsed.get("participant_mode") == "all_members" or bool(re.search(r"\b(all|every)\s+(active\s+)?members?\b|\bevery(one|body)\b", state["user_text"], re.I))
+    participant_scope_unclear = bool(re.search(r"\b(only|except|selected|between)\b", state["user_text"], re.I))
+    default_group_split = not participant_names and not participant_scope_unclear
+    if all_members_requested or all_except_requested or default_group_split:
+        excluded_names = parsed.get("excluded_participants") or []
+        if all_except_requested and not excluded_names:
+            match = re.search(r"\b(?:everyone|everybody|all members?)\s+except\s+([\w .'-]+?)(?:\s+(?:equally|in|for|and)\b|[,.]|$)", state["user_text"], re.I)
+            if match:
+                excluded_names = [match.group(1).strip()]
+        excluded_ids, unresolved_exclusions, ambiguous_exclusions = [], [], []
+        if excluded_names:
+            excluded_ids_people, unresolved_exclusions, ambiguous_exclusions = _resolve_people(members, excluded_names, user_id)
+            excluded_ids = [person.id for person in excluded_ids_people]
+        if unresolved_exclusions or ambiguous_exclusions:
+            return {"response": {"message": "I couldn’t resolve who to exclude from this group expense.", "intent": intent, "missing_fields": unresolved_exclusions, "clarification_options": ambiguous_exclusions}}
+        participant_names = [m.display_name or m.username for m in members if m.id not in set(excluded_ids)]
+    elif len(participant_names) == 1 and participant_names[0].casefold() in {"everyone", "everybody", "all group members", "everyone in the group", "all the members", "all the members of the group"}:
+        participant_names = [m.display_name or m.username for m in members]
+    people, unresolved, ambiguous = _resolve_people(members, participant_names, user_id) if members else ([], [], [])
+    if members and parsed.get("payer_name") and not payer:
+        unresolved.append("payer_name")
+    if members and not payer and not parsed.get("payer_name"):
+        required.append("payer_name")
+    if members and not participant_names:
+        required.append("participants")
+    if parsed.get("amount") is not None and group and Decimal(str(parsed["amount"])) <= 0: required.append("amount")
+    if required or unresolved or ambiguous:
+        return {"response": {"message": "I need a little more information before preparing the expense.", "intent": intent, "missing_fields": list(dict.fromkeys(required + unresolved)), "clarification_options": ambiguous}}
+    if not payer or not people:
+        return {"response": {"message": "Select the payer and at least one participant.", "intent": intent, "missing_fields": ["payer_name", "participants"]}}
+    split_type = parsed.get("split_type") or ("exact" if parsed.get("shares") else "equal")
+    total = Decimal(str(parsed["amount"]))
+    by_name_shares = parsed.get("shares") or {}
+    split_payload = [{"user_id": p.id, "amount": Decimal(str(by_name_shares.get(p.display_name or p.username, by_name_shares.get(p.username, "0")))) if split_type == "exact" else Decimal("0.00")} for p in people]
+    if split_type == "exact" and not parsed.get("shares"):
+        return {"response": {"message": "Please provide each participant’s exact share.", "intent": intent, "missing_fields": ["shares"]}}
+    if split_type == "percentage" and not parsed.get("shares"):
+        return {"response": {"message": "Please provide each participant’s percentage share, totaling 100%.", "intent": intent, "missing_fields": ["shares"]}}
+    percentages = [{"user_id": p.id, "value": Decimal(str(by_name_shares.get(p.display_name or p.username, by_name_shares.get(p.username, "0"))))} for p in people] if split_type == "percentage" else None
+    payload = ExpenseCreate(description=parsed.get("description") or "Group expense", expense_date=parsed.get("expense_date") or date.today(), currency=group.currency, total_amount=total,
+                            paid_by_user_id=payer.id, split_type=split_type, splits=split_payload, percentages=percentages)
+    amounts = _split_amounts(payload)
+    _validate_members(db, group.id, list({payer.id, *[p for p, _ in amounts]}))
+    byid = {p.id: p for p in members}
+    preview = {"action": "Create expense", "group": group.name, "group_id": str(group.id), "description": payload.description,
+               "amount": _money(total), "currency": group.currency, "payer": payer.display_name or payer.username,
+               "participants": [{"name": byid[uid].display_name or byid[uid].username, "user_id": str(uid), "amount": _money(amount)} for uid, amount in amounts],
+               "split_type": split_type, "expense_date": payload.expense_date.isoformat()}
+    action = create_pending_action(db, user_id=user_id, action_type="CREATE_EXPENSE",
+        payload={"group_id": str(group.id), "expense": payload.model_dump(mode="json")},
+        conversation_id=conversation_id, preview=preview)
+    return {"response": {"message": "Review this expense and confirm to save it.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
+
+
+def prepare_expense_change(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    target = parsed.get("target_expense") or parsed.get("description")
+    if not target:
+        return {"response": {"message": "Which expense should I change? Include its description and, if needed, group.", "intent": intent, "missing_fields": ["target_expense"]}}
+    expense, options = _resolve_expense(db, user_id, target, parsed.get("group_name"))
+    if not expense:
+        return {"response": {"message": "I couldn’t identify one matching expense. Choose from these accessible expenses or add the group name.", "intent": intent, "clarification_options": options}}
+    from backend.app.api.v1.endpoints.product import _membership
+    member = _membership(db, expense.group_id, user_id)
+    if expense.created_by_user_id != user_id and member.role != "admin":
+        return {"response": {"message": "Only the expense creator or a group administrator can change or void this expense.", "intent": intent}}
+    if expense.status != "active":
+        return {"response": {"message": "This expense is already voided.", "intent": intent}}
+    group = db.get(Group, expense.group_id)
+    new_description = (parsed.get("new_description") or (None if parsed.get("description") == target else parsed.get("description"))) if intent == "UPDATE_EXPENSE" else None
+    new_amount = parsed.get("amount") if intent == "UPDATE_EXPENSE" else None
+    if intent == "UPDATE_EXPENSE" and new_description is None and new_amount is None:
+        return {"response": {"message": "What should I change: the description, total amount, or both?", "intent": intent, "missing_fields": ["new_description", "amount"]}}
+    preview = {"action": "Update expense" if intent == "UPDATE_EXPENSE" else "Void expense", "group": group.name,
+               "description": new_description or expense.description, "amount": _money(Decimal(str(new_amount)) if new_amount is not None else expense.total_amount),
+               "currency": expense.currency, "payer": (db.get(User, expense.paid_by_user_id).display_name or db.get(User, expense.paid_by_user_id).username),
+               "split_type": "Update existing split" if intent == "UPDATE_EXPENSE" else "Remove from balances", "expense_date": expense.expense_date.isoformat(), "participants": [],
+               "current_description": expense.description, "current_amount": _money(expense.total_amount)}
+    payload = {"group_id": str(expense.group_id), "expense_id": str(expense.id), "description": new_description, "amount": str(new_amount) if new_amount is not None else None}
+    action = create_pending_action(db, user_id=user_id, action_type=intent, payload=payload,
+        conversation_id=conversation_id, preview=preview)
+    return {"response": {"message": "Review this expense change and confirm to proceed.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
+
+
+def prepare_settlement(db: Session, state: AIState, *, conversation_id=None, user_preferences=None):
+    parsed = state["parsed"]
+    user_id = UUID(state["authenticated_user_id"])
+    intent = parsed["intent"]
+    required = [key for key in ("amount", "member_name", "settlement_direction") if not parsed.get(key)]
+    group, choices = _resolve_group(db, user_id, parsed.get("group_name")) if parsed.get("group_name") else (None, [])
+    if parsed.get("group_name") and not group:
+        return {"response": {"message": "Choose the group for this settlement.", "intent": intent, "missing_fields": required, "clarification_options": choices}}
+    if not group and not parsed.get("group_name"):
+        group = _preferred_group(db, user_id, user_preferences)
+    if not group:
+        groups = _user_groups(db, user_id)
+        if len(groups) == 1: group = groups[0]
+        elif len(groups) > 1:
+            return {"response": {"message": "Which group is this settlement for?", "intent": intent, "missing_fields": required + ["group_name"], "clarification_options": [{"id": str(g.id), "name": g.name} for g in groups]}}
+    if not group:
+        return {"response": {"message": "Choose a group before recording this settlement.", "intent": intent, "missing_fields": required + ["group_name"]}}
+    member, unresolved, ambiguous = _resolve_member(_members(db, group.id), parsed.get("member_name"), user_id)
+    if unresolved: required.append("member_name")
+    if required or ambiguous:
+        return {"response": {"message": "I need the amount, group, settlement direction, and one unambiguous group member.", "intent": intent, "missing_fields": list(dict.fromkeys(required)), "clarification_options": ambiguous}}
+    if not member or member.id == user_id:
+        return {"response": {"message": "Choose a different group member as the settlement counterparty.", "intent": intent, "missing_fields": ["member_name"]}}
+    payer_id, recipient_id = (user_id, member.id) if parsed["settlement_direction"] == "user_pays_member" else (member.id, user_id)
+    debtor_id, creditor_id = (payer_id, recipient_id)
+    outstanding, pending = _pairwise_outstanding(db, group.id, debtor_id, creditor_id)
+    available = max(Decimal("0.00"), outstanding - pending)
+    if available <= 0:
+        return {"response": {"message": "There is no available outstanding balance for this settlement direction.", "intent": intent, "data": {"available_amount": _money(available), "currency": group.currency}}}
+    amount = Decimal(str(parsed["amount"]))
+    if amount > available:
+        return {"response": {"message": f"The available amount is {group.currency} {_money(available)}. Enter a full or partial amount up to that value.", "intent": intent, "missing_fields": ["amount"], "data": {"available_amount": _money(available), "currency": group.currency}}}
+    names = {p.id: p.display_name or p.username for p in _members(db, group.id)}
+    preview = {"action": "Record settlement", "group": group.name, "description": "Settlement", "amount": _money(amount), "currency": group.currency,
+               "payer": names[payer_id], "recipient": names[recipient_id], "settlement_status": "Pending payer-to-recipient confirmation" if payer_id == user_id else "Recorded as received",
+               "split_type": "Partial settlement" if amount < available else "Settle available balance", "expense_date": date.today().isoformat(), "participants": [], "available_amount": _money(available)}
+    action = create_pending_action(db, user_id=user_id, action_type="CREATE_SETTLEMENT",
+        payload={"group_id": str(group.id), "payer_user_id": str(payer_id), "recipient_user_id": str(recipient_id), "amount": str(amount), "currency": group.currency},
+        conversation_id=conversation_id, preview=preview)
+    return {"response": {"message": "Review the settlement direction and amount, then confirm.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
+
+
 def build_graph(
     db: Session,
     history: list[dict] | None = None,
@@ -162,6 +370,7 @@ def build_graph(
     user_preferences: dict | None = None,
 ):
     def resolve_context(state: AIState) -> AIState:
+        validate_message(state["user_text"])
         user = db.get(User, UUID(state["authenticated_user_id"]))
         if not user:
             raise ValueError("Authenticated user context is unavailable.")
@@ -219,181 +428,18 @@ def build_graph(
             return {"response": {"message": message, "intent": intent}}
         if intent == "OUT_OF_SCOPE":
             return {"response": {"message": AGENT_PERSONAS["boundary"]["responses"]["out_of_scope"], "intent": intent}}
-        if intent == "CREATE_GROUP":
-            name = parsed.get("name")
-            if not name:
-                return {"response": {"message": "What would you like to name the group?", "intent": intent, "missing_fields": ["name"]}}
-            group_payload = GroupCreate(name=name, description=parsed.get("description"))
-            from backend.app.api.v1.endpoints.product import create_group
-            owner = db.get(User, user_id)
-            created = create_group(group_payload, db, owner)
-            data = created["data"]
-            return {"response": {"message": f"Created the group {data['name']}.", "intent": intent, "data": data}}
-        if intent == "GET_PERSONAL_BALANCE":
-            rows = db.scalars(select(Group).join(Membership, Membership.group_id == Group.id).where(Membership.user_id == user_id, Membership.status == "active").order_by(Group.name)).all()
-            items = [{"group": g.name, "currency": g.currency, "net_amount": _money(_group_net_balances(db, g.id).get(user_id, Decimal("0.00")))} for g in rows]
-            return {"response": {"message": "Here are your current balances by group.", "intent": intent, "data": items}}
-        if intent == "GET_GROUP_BALANCE":
-            group = _preferred_group(db, user_id, user_preferences) if not parsed.get("group_name") else None
-            group, choices = (group, []) if group else _resolve_group(db, user_id, parsed.get("group_name"))
-            if not group:
-                return {"response": {"message": "Which group did you mean?", "intent": intent, "clarification_options": choices}}
-            balances = _group_net_balances(db, group.id)
-            people = {p.id: p for p in db.scalars(select(User).where(User.id.in_(balances))).all()}
-            items = [{"member": people[k].display_name or people[k].username, "currency": group.currency, "net_amount": _money(v)} for k, v in balances.items() if v and k in people]
-            return {"response": {"message": f"Current balances in {group.name}.", "intent": intent, "data": items}}
-        if intent == "GET_EXPENSE_HISTORY":
-            groups = select(Membership.group_id).where(Membership.user_id == user_id, Membership.status == "active")
-            group_name = parsed.get("group_name")
-            query = select(Expense).where(Expense.group_id.in_(groups), Expense.status == "active").order_by(Expense.expense_date.desc()).limit(20)
-            if group_name:
-                group, choices = _resolve_group(db, user_id, group_name)
-                if not group:
-                    return {"response": {"message": "Which group did you mean?", "intent": intent, "clarification_options": choices}}
-                query = query.where(Expense.group_id == group.id)
-            rows = db.scalars(query).all()
-            return {"response": {"message": f"Found {len(rows)} recent expenses.", "intent": intent, "data": [{**_serialize_expense(db, item), "group_name": db.get(Group, item.group_id).name} for item in rows]}}
-        if intent == "CREATE_EXPENSE":
-            required = [key for key in ("group_name", "amount") if not parsed.get(key)]
-            group, group_choices = _resolve_group(db, user_id, parsed.get("group_name")) if parsed.get("group_name") else (None, [])
-            if parsed.get("group_name") and group is None:
-                return {"response": {"message": "Choose a group from your groups.", "intent": intent, "missing_fields": required, "clarification_options": group_choices}}
-            if not parsed.get("group_name"):
-                group = _preferred_group(db, user_id, user_preferences)
-                if group:
-                    required = [key for key in required if key != "group_name"]
-            if not parsed.get("group_name") and not group:
-                groups = _user_groups(db, user_id)
-                if len(groups) == 1:
-                    group = groups[0]
-                    required = [key for key in required if key != "group_name"]
-                elif len(groups) > 1: return {"response": {"message": "Which group should I use?", "intent": intent, "missing_fields": required + ["group_name"], "clarification_options": [{"id": str(g.id), "name": g.name} for g in groups]}}
-            if not group: required.append("group_name")
-            members = _members(db, group.id) if group else []
-            my_user = db.get(User, user_id)
-            payer_name = parsed.get("payer_name")
-            payer = _resolve_person(members, payer_name, user_id) if members and payer_name else (my_user if parsed.get("payer_is_user") is not False else None)
-            participant_names = [name.strip() for name in (parsed.get("participants") or []) if name and name.strip()]
-            # Resolve group membership from authorized DB context. The LLM never
-            # supplies IDs and failure to extract an "everyone" phrase is safe.
-            all_except_requested = parsed.get("participant_mode") == "all_except" or bool(re.search(r"\b(?:everyone|everybody|all\s+(?:active\s+)?members?)\s+except\b", state["user_text"], re.I))
-            all_members_requested = parsed.get("participant_mode") == "all_members" or bool(re.search(r"\b(all|every)\s+(active\s+)?members?\b|\bevery(one|body)\b", state["user_text"], re.I))
-            participant_scope_unclear = bool(re.search(r"\b(only|except|selected|between)\b", state["user_text"], re.I))
-            default_group_split = not participant_names and not participant_scope_unclear
-            if all_members_requested or all_except_requested or default_group_split:
-                excluded_names = parsed.get("excluded_participants") or []
-                if all_except_requested and not excluded_names:
-                    match = re.search(r"\b(?:everyone|everybody|all members?)\s+except\s+([\w .'-]+?)(?:\s+(?:equally|in|for|and)\b|[,.]|$)", state["user_text"], re.I)
-                    if match:
-                        excluded_names = [match.group(1).strip()]
-                excluded_ids, unresolved_exclusions, ambiguous_exclusions = [], [], []
-                if excluded_names:
-                    excluded_ids_people, unresolved_exclusions, ambiguous_exclusions = _resolve_people(members, excluded_names, user_id)
-                    excluded_ids = [person.id for person in excluded_ids_people]
-                if unresolved_exclusions or ambiguous_exclusions:
-                    return {"response": {"message": "I couldn’t resolve who to exclude from this group expense.", "intent": intent, "missing_fields": unresolved_exclusions, "clarification_options": ambiguous_exclusions}}
-                participant_names = [m.display_name or m.username for m in members if m.id not in set(excluded_ids)]
-            elif len(participant_names) == 1 and participant_names[0].casefold() in {"everyone", "everybody", "all group members", "everyone in the group", "all the members", "all the members of the group"}:
-                participant_names = [m.display_name or m.username for m in members]
-            people, unresolved, ambiguous = _resolve_people(members, participant_names, user_id) if members else ([], [], [])
-            if members and parsed.get("payer_name") and not payer:
-                unresolved.append("payer_name")
-            if members and not payer and not parsed.get("payer_name"):
-                required.append("payer_name")
-            if members and not participant_names:
-                required.append("participants")
-            if parsed.get("amount") is not None and group and Decimal(str(parsed["amount"])) <= 0: required.append("amount")
-            if required or unresolved or ambiguous:
-                return {"response": {"message": "I need a little more information before preparing the expense.", "intent": intent, "missing_fields": list(dict.fromkeys(required + unresolved)), "clarification_options": ambiguous}}
-            if not payer or not people:
-                return {"response": {"message": "Select the payer and at least one participant.", "intent": intent, "missing_fields": ["payer_name", "participants"]}}
-            split_type = parsed.get("split_type") or ("exact" if parsed.get("shares") else "equal")
-            total = Decimal(str(parsed["amount"]))
-            by_name_shares = parsed.get("shares") or {}
-            split_payload = [{"user_id": p.id, "amount": Decimal(str(by_name_shares.get(p.display_name or p.username, by_name_shares.get(p.username, "0")))) if split_type == "exact" else Decimal("0.00")} for p in people]
-            if split_type == "exact" and not parsed.get("shares"):
-                return {"response": {"message": "Please provide each participant’s exact share.", "intent": intent, "missing_fields": ["shares"]}}
-            if split_type == "percentage" and not parsed.get("shares"):
-                return {"response": {"message": "Please provide each participant’s percentage share, totaling 100%.", "intent": intent, "missing_fields": ["shares"]}}
-            percentages = [{"user_id": p.id, "value": Decimal(str(by_name_shares.get(p.display_name or p.username, by_name_shares.get(p.username, "0"))))} for p in people] if split_type == "percentage" else None
-            payload = ExpenseCreate(description=parsed.get("description") or "Group expense", expense_date=parsed.get("expense_date") or date.today(), currency=group.currency, total_amount=total,
-                                    paid_by_user_id=payer.id, split_type=split_type, splits=split_payload, percentages=percentages)
-            amounts = _split_amounts(payload)
-            _validate_members(db, group.id, list({payer.id, *[p for p, _ in amounts]}))
-            byid = {p.id: p for p in members}
-            preview = {"action": "Create expense", "group": group.name, "group_id": str(group.id), "description": payload.description,
-                       "amount": _money(total), "currency": group.currency, "payer": payer.display_name or payer.username,
-                       "participants": [{"name": byid[uid].display_name or byid[uid].username, "user_id": str(uid), "amount": _money(amount)} for uid, amount in amounts],
-                       "split_type": split_type, "expense_date": payload.expense_date.isoformat()}
-            action = AIPendingAction(user_id=user_id, action_type="CREATE_EXPENSE", payload=json.dumps({"group_id": str(group.id), "expense": payload.model_dump(mode="json")}),
-                                     conversation_id=conversation_id, preview=json.dumps(preview), idempotency_key=str(uuid4()), status="pending", expires_at=datetime.now(UTC)+timedelta(minutes=10))
-            db.add(action); db.commit(); db.refresh(action)
-            return {"response": {"message": "Review this expense and confirm to save it.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
-        if intent in {"UPDATE_EXPENSE", "DELETE_EXPENSE"}:
-            target = parsed.get("target_expense") or parsed.get("description")
-            if not target:
-                return {"response": {"message": "Which expense should I change? Include its description and, if needed, group.", "intent": intent, "missing_fields": ["target_expense"]}}
-            expense, options = _resolve_expense(db, user_id, target, parsed.get("group_name"))
-            if not expense:
-                return {"response": {"message": "I couldn’t identify one matching expense. Choose from these accessible expenses or add the group name.", "intent": intent, "clarification_options": options}}
-            from backend.app.api.v1.endpoints.product import _membership
-            member = _membership(db, expense.group_id, user_id)
-            if expense.created_by_user_id != user_id and member.role != "admin":
-                return {"response": {"message": "Only the expense creator or a group administrator can change or void this expense.", "intent": intent}}
-            if expense.status != "active":
-                return {"response": {"message": "This expense is already voided.", "intent": intent}}
-            group = db.get(Group, expense.group_id)
-            new_description = (parsed.get("new_description") or (None if parsed.get("description") == target else parsed.get("description"))) if intent == "UPDATE_EXPENSE" else None
-            new_amount = parsed.get("amount") if intent == "UPDATE_EXPENSE" else None
-            if intent == "UPDATE_EXPENSE" and new_description is None and new_amount is None:
-                return {"response": {"message": "What should I change: the description, total amount, or both?", "intent": intent, "missing_fields": ["new_description", "amount"]}}
-            preview = {"action": "Update expense" if intent == "UPDATE_EXPENSE" else "Void expense", "group": group.name,
-                       "description": new_description or expense.description, "amount": _money(Decimal(str(new_amount)) if new_amount is not None else expense.total_amount),
-                       "currency": expense.currency, "payer": (db.get(User, expense.paid_by_user_id).display_name or db.get(User, expense.paid_by_user_id).username),
-                       "split_type": "Update existing split" if intent == "UPDATE_EXPENSE" else "Remove from balances", "expense_date": expense.expense_date.isoformat(), "participants": [],
-                       "current_description": expense.description, "current_amount": _money(expense.total_amount)}
-            payload = {"group_id": str(expense.group_id), "expense_id": str(expense.id), "description": new_description, "amount": str(new_amount) if new_amount is not None else None}
-            action = AIPendingAction(user_id=user_id, action_type=intent, payload=json.dumps(payload), conversation_id=conversation_id,
-                preview=json.dumps(preview), idempotency_key=str(uuid4()), status="pending", expires_at=datetime.now(UTC)+timedelta(minutes=10))
-            db.add(action); db.commit(); db.refresh(action)
-            return {"response": {"message": "Review this expense change and confirm to proceed.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
-        if intent == "CREATE_SETTLEMENT":
-            required = [key for key in ("amount", "member_name", "settlement_direction") if not parsed.get(key)]
-            group, choices = _resolve_group(db, user_id, parsed.get("group_name")) if parsed.get("group_name") else (None, [])
-            if parsed.get("group_name") and not group:
-                return {"response": {"message": "Choose the group for this settlement.", "intent": intent, "missing_fields": required, "clarification_options": choices}}
-            if not group and not parsed.get("group_name"):
-                group = _preferred_group(db, user_id, user_preferences)
-            if not group:
-                groups = _user_groups(db, user_id)
-                if len(groups) == 1: group = groups[0]
-                elif len(groups) > 1:
-                    return {"response": {"message": "Which group is this settlement for?", "intent": intent, "missing_fields": required + ["group_name"], "clarification_options": [{"id": str(g.id), "name": g.name} for g in groups]}}
-            if not group:
-                return {"response": {"message": "Choose a group before recording this settlement.", "intent": intent, "missing_fields": required + ["group_name"]}}
-            member, unresolved, ambiguous = _resolve_member(_members(db, group.id), parsed.get("member_name"), user_id)
-            if unresolved: required.append("member_name")
-            if required or ambiguous:
-                return {"response": {"message": "I need the amount, group, settlement direction, and one unambiguous group member.", "intent": intent, "missing_fields": list(dict.fromkeys(required)), "clarification_options": ambiguous}}
-            if not member or member.id == user_id:
-                return {"response": {"message": "Choose a different group member as the settlement counterparty.", "intent": intent, "missing_fields": ["member_name"]}}
-            payer_id, recipient_id = (user_id, member.id) if parsed["settlement_direction"] == "user_pays_member" else (member.id, user_id)
-            debtor_id, creditor_id = (payer_id, recipient_id)
-            outstanding, pending = _pairwise_outstanding(db, group.id, debtor_id, creditor_id)
-            available = max(Decimal("0.00"), outstanding - pending)
-            if available <= 0:
-                return {"response": {"message": "There is no available outstanding balance for this settlement direction.", "intent": intent, "data": {"available_amount": _money(available), "currency": group.currency}}}
-            amount = Decimal(str(parsed["amount"]))
-            if amount > available:
-                return {"response": {"message": f"The available amount is {group.currency} {_money(available)}. Enter a full or partial amount up to that value.", "intent": intent, "missing_fields": ["amount"], "data": {"available_amount": _money(available), "currency": group.currency}}}
-            names = {p.id: p.display_name or p.username for p in _members(db, group.id)}
-            preview = {"action": "Record settlement", "group": group.name, "description": "Settlement", "amount": _money(amount), "currency": group.currency,
-                       "payer": names[payer_id], "recipient": names[recipient_id], "settlement_status": "Pending payer-to-recipient confirmation" if payer_id == user_id else "Recorded as received",
-                       "split_type": "Partial settlement" if amount < available else "Settle available balance", "expense_date": date.today().isoformat(), "participants": [], "available_amount": _money(available)}
-            action = AIPendingAction(user_id=user_id, action_type="CREATE_SETTLEMENT", payload=json.dumps({"group_id": str(group.id), "payer_user_id": str(payer_id), "recipient_user_id": str(recipient_id), "amount": str(amount), "currency": group.currency}),
-                conversation_id=conversation_id, preview=json.dumps(preview), idempotency_key=str(uuid4()), status="pending", expires_at=datetime.now(UTC)+timedelta(minutes=10))
-            db.add(action); db.commit(); db.refresh(action)
-            return {"response": {"message": "Review the settlement direction and amount, then confirm.", "intent": intent, "pending_action_id": str(action.id), "action_preview": preview, "confirmation_required": True}}
+        operations = {
+            "CREATE_GROUP": create_group,
+            "GET_PERSONAL_BALANCE": personal_balances,
+            "GET_GROUP_BALANCE": group_balances,
+            "GET_EXPENSE_HISTORY": expense_history,
+            "CREATE_EXPENSE": prepare_expense,
+            "UPDATE_EXPENSE": prepare_expense_change,
+            "DELETE_EXPENSE": prepare_expense_change,
+            "CREATE_SETTLEMENT": prepare_settlement,
+        }
+        if intent in operations:
+            return operations[intent](db, state, conversation_id=conversation_id, user_preferences=user_preferences)
         if intent == "GENERAL_QUESTION":
             return {"response": _answer_knowledge_question(state["user_text"], intent)}
         return {"response": {"message": "I can’t perform that request yet. Try asking about your balances, recent expenses, or a new group expense.", "intent": intent}}
@@ -432,8 +478,7 @@ def build_graph(
         try:
             result = AgentResult.model_validate(state["specialist_result"])
             response = result.result if result.succeeded else {"message": "I couldn’t complete that request. Please try again shortly.", "intent": result.intent}
-            if not isinstance(response.get("message"), str):
-                raise ValueError("Specialist response is missing a message.")
+            validate_response(response)
             return {"response": response}
         except Exception as exc:
             log.warning("AI supervisor rejected specialist output: %s", type(exc).__name__)

@@ -5,7 +5,7 @@ from uuid import UUID
 
 import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -14,6 +14,7 @@ from backend.app.dependencies import get_current_user, get_db, get_user_from_acc
 from backend.app.models import AIConversation, AIMessage, AIPendingAction, AIUserMemory, Group, Membership, User
 from backend.app.services.ai import build_graph, check_ollama, execute_pending, transcribe_audio, transcribe_pcm_audio, transcribe_pcm_window
 from backend.app.services.observability import observe
+from backend.app.guardrails.validation import validate_message
 
 router = APIRouter(prefix="/ai", tags=["AI assistant"])
 log = logging.getLogger(__name__)
@@ -26,6 +27,11 @@ VOICE_OVERLAP_SECONDS = 0.8
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     conversation_id: UUID | None = None
+
+    @field_validator("message")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        return validate_message(value)
 
 
 class MemoryPatch(BaseModel):
